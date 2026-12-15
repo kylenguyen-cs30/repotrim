@@ -1,9 +1,10 @@
+use std::fs;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 
-use anyhow::{anyhow, Result};
+use anyhow::{Context, Result, anyhow};
 use clap::Parser;
-use repotrim::build_graph;
+use repotrim::{build_graph, render_file};
 
 /// Trim repository context for LLMs and AI coding harnesses.
 #[derive(Debug, Parser)]
@@ -35,12 +36,18 @@ fn run(cli: Cli) -> Result<()> {
     let resolved = resolve_files(&cli.files)?;
     let graph = build_graph(&resolved)?;
 
-    // Phase 2 stub: print the resolved local dependency closure, focal files
-    // first in input order, then BFS discovery order. Pruning, tokens, and the
-    // `--json` ledger arrive in later phases.
+    // Phase 3 stub: print each reachable file, full for focal files and pruned
+    // for dependencies. The Markdown bundle / `--json` ledger arrive in Phase 4.
     let _ = cli.json;
     for file in &graph.files {
-        println!("{}", file.path.display());
+        let source = fs::read_to_string(&file.path)
+            .with_context(|| format!("cannot read {}", file.path.display()))?;
+        let rendered = render_file(&file.path, &source, file.focal);
+        println!("== {} ==", file.path.display());
+        print!("{rendered}");
+        if !rendered.ends_with('\n') {
+            println!();
+        }
     }
 
     Ok(())

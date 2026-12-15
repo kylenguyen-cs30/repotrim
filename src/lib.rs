@@ -5,11 +5,13 @@
 
 pub mod graph;
 pub mod language;
+pub mod prune;
 pub mod resolve;
 pub mod root;
 
 pub use graph::{FileNode, Graph, build_graph};
 pub use language::Language;
+pub use prune::render_file;
 pub use root::{TsConfig, find_repo_root};
 
 // Re-exported dependencies used by later phases (pruning, tokens, JSON
