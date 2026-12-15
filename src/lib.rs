@@ -1,10 +1,19 @@
 //! repotrim — trim repository context for LLMs and AI coding harnesses.
 //!
-//! Module root for the library crate. Future phases add and re-export the
-//! language, root, graph, pruning, token, and output modules here.
+//! Library crate: language detection, repo-root detection, local import graph
+//! construction, pruning, token counting, and output rendering.
 
-// Re-exported now so the Phase 1 scaffold compiles cleanly with the
-// dependencies that later phases use.
+pub mod graph;
+pub mod language;
+pub mod resolve;
+pub mod root;
+
+pub use graph::{FileNode, Graph, build_graph};
+pub use language::Language;
+pub use root::{TsConfig, find_repo_root};
+
+// Re-exported dependencies used by later phases (pruning, tokens, JSON
+// ledger) so the crate compiles cleanly as the modules land.
 pub use serde;
 pub use serde_json;
 pub use tiktoken_rs;

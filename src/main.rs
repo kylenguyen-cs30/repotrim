@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use anyhow::{anyhow, Result};
 use clap::Parser;
+use repotrim::build_graph;
 
 /// Trim repository context for LLMs and AI coding harnesses.
 #[derive(Debug, Parser)]
@@ -32,12 +33,14 @@ fn resolve_files(files: &[PathBuf]) -> Result<Vec<PathBuf>> {
 
 fn run(cli: Cli) -> Result<()> {
     let resolved = resolve_files(&cli.files)?;
+    let graph = build_graph(&resolved)?;
 
-    // Stub handler: print the resolved focal files. Graph, pruning, tokens,
-    // and the `--json` ledger arrive in later phases.
+    // Phase 2 stub: print the resolved local dependency closure, focal files
+    // first in input order, then BFS discovery order. Pruning, tokens, and the
+    // `--json` ledger arrive in later phases.
     let _ = cli.json;
-    for path in &resolved {
-        println!("{}", path.display());
+    for file in &graph.files {
+        println!("{}", file.path.display());
     }
 
     Ok(())
