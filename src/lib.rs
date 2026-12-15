@@ -5,17 +5,22 @@
 
 pub mod graph;
 pub mod language;
+pub mod output;
 pub mod prune;
 pub mod resolve;
 pub mod root;
+pub mod tokens;
 
 pub use graph::{FileNode, Graph, build_graph};
 pub use language::Language;
+pub use output::{
+    OutputFile, display_path, fence_language, render_ledger, render_markdown,
+};
 pub use prune::render_file;
 pub use root::{TsConfig, find_repo_root};
+pub use tokens::count;
 
-// Re-exported dependencies used by later phases (pruning, tokens, JSON
-// ledger) so the crate compiles cleanly as the modules land.
+// Re-exported dependencies used by the library modules.
 pub use serde;
 pub use serde_json;
 pub use tiktoken_rs;

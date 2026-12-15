@@ -4,7 +4,10 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
-use repotrim::{build_graph, render_file};
+use repotrim::{
+    OutputFile, build_graph, count, display_path, fence_language, render_file, render_ledger,
+    render_markdown,
+};
 
 /// Trim repository context for LLMs and AI coding harnesses.
 #[derive(Debug, Parser)]
@@ -36,18 +39,25 @@ fn run(cli: Cli) -> Result<()> {
     let resolved = resolve_files(&cli.files)?;
     let graph = build_graph(&resolved)?;
 
-    // Phase 3 stub: print each reachable file, full for focal files and pruned
-    // for dependencies. The Markdown bundle / `--json` ledger arrive in Phase 4.
-    let _ = cli.json;
-    for file in &graph.files {
-        let source = fs::read_to_string(&file.path)
-            .with_context(|| format!("cannot read {}", file.path.display()))?;
-        let rendered = render_file(&file.path, &source, file.focal);
-        println!("== {} ==", file.path.display());
-        print!("{rendered}");
-        if !rendered.ends_with('\n') {
-            println!();
-        }
+    let mut files = Vec::with_capacity(graph.files.len());
+    for node in &graph.files {
+        let source = fs::read_to_string(&node.path)
+            .with_context(|| format!("cannot read {}", node.path.display()))?;
+        let content = render_file(&node.path, &source, node.focal);
+        let tokens = count(&content);
+        files.push(OutputFile {
+            path: display_path(&node.path, &graph.root),
+            language: fence_language(&node.path),
+            content,
+            focal: node.focal,
+            tokens,
+        });
+    }
+
+    if cli.json {
+        println!("{}", render_ledger(&files));
+    } else {
+        print!("{}", render_markdown(&files));
     }
 
     Ok(())
