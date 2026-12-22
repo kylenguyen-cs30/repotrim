@@ -7,16 +7,19 @@ pub mod graph;
 pub mod language;
 pub mod output;
 pub mod prune;
+pub mod repo;
 pub mod resolve;
 pub mod root;
 pub mod tokens;
 
 pub use graph::{FileNode, Graph, build_graph};
 pub use language::Language;
-pub use output::{
-    OutputFile, display_path, fence_language, render_ledger, render_markdown,
-};
+pub use output::{OutputFile, display_path, fence_language, render_ledger, render_markdown};
 pub use prune::render_file;
+pub use repo::{
+    DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_VISITED_FILES, DEFAULT_TOKEN_BUDGET, RepoTrimOptions,
+    RepotrimError, SkipReason, SkippedFile, TRUNCATION_MARKER, TrimmedRepo, trim_repository,
+};
 pub use root::{TsConfig, find_repo_root};
 pub use tokens::count;
 

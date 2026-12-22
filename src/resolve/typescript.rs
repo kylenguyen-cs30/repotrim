@@ -99,10 +99,10 @@ pub fn resolve_imports(file: &Path, repo_root: &Path, config: &TsConfig) -> Vec<
     let mut seen = HashSet::new();
     let mut resolved = Vec::new();
     for specifier in extract_specifiers(&source, tsx) {
-        if let Some(path) = resolve_specifier(&specifier, file, &root, config) {
-            if seen.insert(path.clone()) {
-                resolved.push(path);
-            }
+        if let Some(path) = resolve_specifier(&specifier, file, &root, config)
+            && seen.insert(path.clone())
+        {
+            resolved.push(path);
         }
     }
     resolved
@@ -149,10 +149,10 @@ fn resolve_path_candidates(base: &Path, repo_root: &Path) -> Option<PathBuf> {
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase);
 
-    if let Some(ext) = &ext {
-        if !SUPPORTED_EXTENSIONS.contains(&ext.as_str()) {
-            return None;
-        }
+    if let Some(ext) = &ext
+        && !SUPPORTED_EXTENSIONS.contains(&ext.as_str())
+    {
+        return None;
     }
 
     let mut candidates: Vec<PathBuf> = Vec::new();

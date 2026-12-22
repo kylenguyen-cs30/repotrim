@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 
 use crate::language::Language;
 use crate::resolve::{python, typescript};
-use crate::root::{find_repo_root, TsConfig};
+use crate::root::{TsConfig, find_repo_root};
 
 /// One reachable local source file in the dependency graph.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,8 +43,8 @@ pub fn build_graph(roots: &[PathBuf]) -> Result<Graph> {
     // Seed the queue with focal files in input order; dedupe duplicates while
     // keeping the focal flag.
     for root in roots {
-        let canonical = fs::canonicalize(root)
-            .with_context(|| format!("cannot resolve {}", root.display()))?;
+        let canonical =
+            fs::canonicalize(root).with_context(|| format!("cannot resolve {}", root.display()))?;
         if Language::detect(&canonical).is_none() {
             continue;
         }

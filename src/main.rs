@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
 use repotrim::{
-    OutputFile, build_graph, count, display_path, fence_language, render_file, render_ledger,
-    render_markdown,
+    OutputFile, RepoTrimOptions, build_graph, count, display_path, fence_language, render_file,
+    render_ledger, render_markdown, trim_repository,
 };
 
 /// Trim repository context for LLMs and AI coding harnesses.
@@ -14,8 +14,21 @@ use repotrim::{
 #[command(name = "repotrim", version, about)]
 struct Cli {
     /// Focal source files whose bodies are kept in full (one or more)
-    #[arg(value_name = "FILE", required = true)]
+    #[arg(value_name = "FILE", conflicts_with = "repo")]
     files: Vec<PathBuf>,
+
+    /// Trim a whole repository directory into a token-budgeted context bundle
+    #[arg(long, value_name = "DIR", conflicts_with = "files")]
+    repo: Option<PathBuf>,
+
+    /// Maximum total tokens for --repo mode
+    #[arg(
+        long,
+        value_name = "TOKENS",
+        requires = "repo",
+        default_value_t = repotrim::DEFAULT_TOKEN_BUDGET
+    )]
+    budget: usize,
 
     /// Print the JSON token ledger instead of the Markdown bundle
     #[arg(long)]
@@ -36,6 +49,34 @@ fn resolve_files(files: &[PathBuf]) -> Result<Vec<PathBuf>> {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    if let Some(repo) = cli.repo {
+        let trimmed = trim_repository(
+            &repo,
+            &RepoTrimOptions {
+                token_budget: cli.budget,
+                ..Default::default()
+            },
+        )?;
+        for warning in &trimmed.warnings {
+            eprintln!("warning: {warning}");
+        }
+        for skipped in &trimmed.skipped {
+            eprintln!("skipped: {} ({:?})", skipped.path, skipped.reason);
+        }
+        if cli.json {
+            println!("{}", trimmed.to_ledger_json());
+        } else {
+            print!("{}", trimmed.to_markdown());
+        }
+        return Ok(());
+    }
+
+    if cli.files.is_empty() {
+        return Err(anyhow!(
+            "no input files provided; pass FILE... or --repo <DIR>"
+        ));
+    }
+
     let resolved = resolve_files(&cli.files)?;
     let graph = build_graph(&resolved)?;
 

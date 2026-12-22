@@ -270,7 +270,10 @@ mod tests {
 
     #[test]
     fn matches_wildcard_and_exact_aliases() {
-        assert_eq!(match_alias("@/*", "@/app/lib/axios"), Some((2, Some("app/lib/axios"))));
+        assert_eq!(
+            match_alias("@/*", "@/app/lib/axios"),
+            Some((2, Some("app/lib/axios")))
+        );
         assert_eq!(match_alias("~exact", "~exact"), Some((6, None)));
         assert_eq!(match_alias("@/*", "react"), None);
     }

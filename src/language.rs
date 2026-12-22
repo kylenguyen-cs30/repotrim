@@ -41,7 +41,10 @@ mod tests {
 
     #[test]
     fn detects_python() {
-        assert_eq!(Language::detect(Path::new("app.py")), Some(Language::Python));
+        assert_eq!(
+            Language::detect(Path::new("app.py")),
+            Some(Language::Python)
+        );
     }
 
     #[test]

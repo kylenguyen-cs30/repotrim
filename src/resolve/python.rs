@@ -60,10 +60,10 @@ pub fn resolve_imports(file: &Path, repo_root: &Path) -> Vec<PathBuf> {
     let mut seen = HashSet::new();
     let mut resolved = Vec::new();
     for module in extract_modules(&source) {
-        if let Some(path) = resolve_module(&module, &file, &root) {
-            if seen.insert(path.clone()) {
-                resolved.push(path);
-            }
+        if let Some(path) = resolve_module(&module, &file, &root)
+            && seen.insert(path.clone())
+        {
+            resolved.push(path);
         }
     }
     resolved

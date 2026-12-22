@@ -30,7 +30,11 @@ pub fn prune(source: &str) -> String {
                 "import_statement" | "import_from_statement" | "future_import_statement"
             );
             if !output.is_empty() {
-                output.push_str(if is_import && last_was_import { "\n" } else { "\n\n" });
+                output.push_str(if is_import && last_was_import {
+                    "\n"
+                } else {
+                    "\n\n"
+                });
             }
             output.push_str(&rendered);
             last_was_import = is_import;
@@ -310,14 +314,28 @@ if __name__ == "__main__":
         assert!(!pruned.contains("settings"));
 
         assert!(pruned.contains("def plain(a, b=2):\n    …"));
-        assert!(pruned.contains("async def fetch(url: str) -> str:\n    \"\"\"Fetch a page.\"\"\"\n    …"));
+        assert!(
+            pruned.contains(
+                "async def fetch(url: str) -> str:\n    \"\"\"Fetch a page.\"\"\"\n    …"
+            )
+        );
         assert!(pruned.contains("@route(\"/x\")\n@guard\ndef decorated(value: int) -> int:\n    \"\"\"Doc for decorated.\"\"\"\n    …"));
         assert!(pruned.contains("class Base:\n    …"));
         assert!(pruned.contains("class Model(Base, Mixin):\n    \"\"\"A model docstring.\"\"\""));
-        assert!(pruned.contains("@property\n    def name(self):\n        \"\"\"Name doc.\"\"\"\n        …"));
+        assert!(
+            pruned.contains(
+                "@property\n    def name(self):\n        \"\"\"Name doc.\"\"\"\n        …"
+            )
+        );
         assert!(pruned.contains("def save(self, force: bool = False):\n        …"));
 
-        for forbidden in ["SECRET_BODY", "SECRET_MAIN", "secret = value", "print(", "return a + b"] {
+        for forbidden in [
+            "SECRET_BODY",
+            "SECRET_MAIN",
+            "secret = value",
+            "print(",
+            "return a + b",
+        ] {
             assert!(!pruned.contains(forbidden), "leaked {forbidden}:\n{pruned}");
         }
     }

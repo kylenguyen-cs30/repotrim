@@ -16,8 +16,19 @@ pub struct OutputFile {
     pub tokens: usize,
 }
 
-/// Code-fence language tag from a file extension.
+/// Code-fence language tag from a file extension or well-known filename.
 pub fn fence_language(path: &Path) -> &'static str {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if file_name == "dockerfile" || file_name.starts_with("dockerfile.") {
+        return "dockerfile";
+    }
+    if file_name == "makefile" || file_name == "gnumakefile" {
+        return "makefile";
+    }
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -29,6 +40,56 @@ pub fn fence_language(path: &Path) -> &'static str {
         "js" | "mjs" | "cjs" => "js",
         "jsx" => "jsx",
         "py" => "python",
+        "pyi" => "python",
+        "rs" => "rust",
+        "go" => "go",
+        "java" => "java",
+        "kt" | "kts" => "kotlin",
+        "scala" | "sc" => "scala",
+        "c" | "h" => "c",
+        "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => "cpp",
+        "cs" => "csharp",
+        "rb" => "ruby",
+        "php" => "php",
+        "swift" => "swift",
+        "m" | "mm" => "objc",
+        "sql" => "sql",
+        "sh" | "bash" | "zsh" => "bash",
+        "ps1" => "powershell",
+        "lua" => "lua",
+        "ex" | "exs" => "elixir",
+        "erl" | "hrl" => "erlang",
+        "clj" | "cljs" | "cljc" => "clojure",
+        "fs" | "fsx" | "fsi" => "fsharp",
+        "vb" => "vb",
+        "pl" | "pm" => "perl",
+        "r" => "r",
+        "dart" => "dart",
+        "zig" => "zig",
+        "nim" => "nim",
+        "jl" => "julia",
+        "groovy" | "gradle" => "groovy",
+        "vue" => "vue",
+        "svelte" => "svelte",
+        "astro" => "astro",
+        "html" | "htm" => "html",
+        "css" => "css",
+        "scss" => "scss",
+        "sass" => "sass",
+        "less" => "less",
+        "xml" => "xml",
+        "yaml" | "yml" => "yaml",
+        "json" | "jsonc" => "json",
+        "toml" => "toml",
+        "ini" | "cfg" | "conf" => "ini",
+        "md" | "mdx" => "markdown",
+        "txt" => "text",
+        "proto" => "protobuf",
+        "graphql" | "gql" => "graphql",
+        "tf" | "tfvars" => "hcl",
+        "hcl" => "hcl",
+        "nix" => "nix",
+        "env" => "dotenv",
         _ => "",
     }
 }
@@ -150,6 +211,21 @@ mod tests {
         assert_eq!(fence_language(Path::new("a.mjs")), "js");
         assert_eq!(fence_language(Path::new("a.jsx")), "jsx");
         assert_eq!(fence_language(Path::new("a.py")), "python");
+    }
+
+    #[test]
+    fn maps_additional_languages_and_special_filenames() {
+        assert_eq!(fence_language(Path::new("src/main.rs")), "rust");
+        assert_eq!(fence_language(Path::new("cmd/main.go")), "go");
+        assert_eq!(fence_language(Path::new("App.java")), "java");
+        assert_eq!(fence_language(Path::new("Dockerfile")), "dockerfile");
+        assert_eq!(
+            fence_language(Path::new(".github/workflows/ci.yml")),
+            "yaml"
+        );
+        assert_eq!(fence_language(Path::new("Cargo.toml")), "toml");
+        assert_eq!(fence_language(Path::new("README.md")), "markdown");
+        assert_eq!(fence_language(Path::new("unknown.binext")), "");
     }
 
     #[test]

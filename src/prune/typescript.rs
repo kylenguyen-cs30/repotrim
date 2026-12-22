@@ -40,7 +40,11 @@ pub fn prune(source: &str, tsx: bool) -> String {
             block.push_str(rendered.trim_end());
             let is_import = matches!(child.kind(), "import_statement" | "import_alias");
             if !output.is_empty() {
-                output.push_str(if is_import && last_was_import { "\n" } else { "\n\n" });
+                output.push_str(if is_import && last_was_import {
+                    "\n"
+                } else {
+                    "\n\n"
+                });
             }
             output.push_str(&block);
             last_was_import = is_import;
@@ -81,7 +85,9 @@ fn render_top_level(node: Node, source: &str) -> Option<String> {
 
 fn render_export(node: Node, source: &str) -> Option<String> {
     if let Some(decl) = node.child_by_field_name("declaration") {
-        let prefix = source.get(node.start_byte()..decl.start_byte()).unwrap_or("");
+        let prefix = source
+            .get(node.start_byte()..decl.start_byte())
+            .unwrap_or("");
         return match decl.kind() {
             "interface_declaration"
             | "type_alias_declaration"
@@ -93,9 +99,10 @@ fn render_export(node: Node, source: &str) -> Option<String> {
             "function_declaration" | "generator_function_declaration" => {
                 Some(format!("{prefix}{}", render_function(decl, source)))
             }
-            "lexical_declaration" | "variable_declaration" => {
-                Some(format!("{prefix}{}", render_variable_declaration(decl, source)))
-            }
+            "lexical_declaration" | "variable_declaration" => Some(format!(
+                "{prefix}{}",
+                render_variable_declaration(decl, source)
+            )),
             "ambient_declaration" => Some(node_text(node, source)),
             _ => Some(node_text(node, source)),
         };
@@ -110,7 +117,9 @@ fn render_export(node: Node, source: &str) -> Option<String> {
     let value = node.child_by_field_name("value");
     match value {
         Some(expr) if !matches!(expr.kind(), "identifier" | "member_expression") => {
-            let prefix = source.get(node.start_byte()..expr.start_byte()).unwrap_or("");
+            let prefix = source
+                .get(node.start_byte()..expr.start_byte())
+                .unwrap_or("");
             Some(format!("{}…;", prefix.trim_end()))
         }
         _ => Some(node_text(node, source)),
@@ -154,10 +163,10 @@ fn collect_default_replacements(node: Node, end: usize, out: &mut Vec<(usize, us
         "required_parameter" | "optional_parameter" => {
             let value = node.child_by_field_name("value");
             let value_range = value.map(|v| (v.start_byte(), v.end_byte()));
-            if let Some(range) = value_range {
-                if range.1 <= end {
-                    out.push(range);
-                }
+            if let Some(range) = value_range
+                && range.1 <= end
+            {
+                out.push(range);
             }
             for child in named_children(node) {
                 if Some((child.start_byte(), child.end_byte())) == value_range {
@@ -167,10 +176,10 @@ fn collect_default_replacements(node: Node, end: usize, out: &mut Vec<(usize, us
             }
         }
         "assignment_pattern" | "object_assignment_pattern" => {
-            if let Some(right) = node.child_by_field_name("right") {
-                if right.end_byte() <= end {
-                    out.push((right.start_byte(), right.end_byte()));
-                }
+            if let Some(right) = node.child_by_field_name("right")
+                && right.end_byte() <= end
+            {
+                out.push((right.start_byte(), right.end_byte()));
             }
             if let Some(left) = node.child_by_field_name("left") {
                 collect_default_replacements(left, end, out);
@@ -363,17 +372,35 @@ export default handler;
         let pruned = prune(source, true);
 
         assert!(pruned.contains("import { helper } from \"./helper\";"));
-        assert!(pruned.contains("export interface Options {\n  name: string;\n  count?: number;\n}"));
+        assert!(
+            pruned.contains("export interface Options {\n  name: string;\n  count?: number;\n}")
+        );
         assert!(pruned.contains("export type Id = string | number;"));
         assert!(pruned.contains("export enum Color {\n  Red,\n  Blue,\n}"));
-        assert!(pruned.contains("/** Adds two numbers. */\nexport function add(a: number, b: number = …): number { … }"));
-        assert!(pruned.contains("/** A class doc. */\nexport class Service extends Base implements Runnable {"));
+        assert!(pruned.contains(
+            "/** Adds two numbers. */\nexport function add(a: number, b: number = …): number { … }"
+        ));
+        assert!(pruned.contains(
+            "/** A class doc. */\nexport class Service extends Base implements Runnable {"
+        ));
         assert!(pruned.contains("/** Field doc. */\n  private cache: Map<string, number> = …;"));
-        assert!(pruned.contains("/** Method doc. */\n  async run(input: Options = …): Promise<void> { … }"));
-        assert!(pruned.contains("/** Const doc. */\nexport const handler = ({ fallback = … }: Options): void => …;"));
+        assert!(
+            pruned.contains(
+                "/** Method doc. */\n  async run(input: Options = …): Promise<void> { … }"
+            )
+        );
+        assert!(pruned.contains(
+            "/** Const doc. */\nexport const handler = ({ fallback = … }: Options): void => …;"
+        ));
         assert!(pruned.contains("export default handler;"));
 
-        for forbidden in ["SECRET_BODY", "SECRET_HANDLER", "SECRET_JSX", "const secret", "console.log"] {
+        for forbidden in [
+            "SECRET_BODY",
+            "SECRET_HANDLER",
+            "SECRET_JSX",
+            "const secret",
+            "console.log",
+        ] {
             assert!(!pruned.contains(forbidden), "leaked {forbidden}:\n{pruned}");
         }
     }
