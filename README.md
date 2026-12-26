@@ -6,6 +6,7 @@ and a hard token budget—without dumping an entire repository into the prompt.<
 
 <p align="center">
   <a href="https://github.com/kylenguyen-cs30/repotrim/actions/workflows/ci.yml"><img src="https://github.com/kylenguyen-cs30/repotrim/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://crates.io/crates/repotrim"><img src="https://img.shields.io/crates/v/repotrim?color=E4703E&label=crates.io" alt="crates.io version"></a>
   <img src="https://img.shields.io/badge/license-MIT-555" alt="MIT license">
   <img src="https://img.shields.io/badge/rust-edition%202024-orange" alt="Rust edition 2024">
   <img src="https://img.shields.io/badge/homebrew-tap-E4703E" alt="Homebrew tap">
@@ -47,6 +48,12 @@ brew trust kylenguyen-cs30/tap
 brew install repotrim
 
 repotrim --repo . --budget 25000
+```
+
+Or with Cargo:
+
+```sh
+cargo install repotrim
 ```
 
 From source:
