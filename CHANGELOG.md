@@ -2,7 +2,7 @@
 
 All notable changes to repotrim are documented here.
 
-## [Unreleased]
+## [0.3.0] - 2026-12-25
 
 ### Added
 
