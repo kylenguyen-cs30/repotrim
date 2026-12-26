@@ -1,30 +1,140 @@
-# repotrim
+<h1 align="center">repotrim</h1>
 
-Trim repository context for LLMs and AI coding harnesses.
+<p align="center"><b>Less context. More signal.</b><br>
+Give your coding agents the files that matter—full focal files, pruned dependencies,
+and a hard token budget—without dumping an entire repository into the prompt.</p>
 
-## Install
+<p align="center">
+  <img src="https://img.shields.io/badge/license-MIT-555" alt="MIT license">
+  <img src="https://img.shields.io/badge/rust-edition%202024-orange" alt="Rust edition 2024">
+  <img src="https://img.shields.io/badge/homebrew-tap-E4703E" alt="Homebrew tap">
+</p>
 
-```bash
+<p align="center"><b><a href="#quick-start">Install</a></b> · <a href="#usage">Usage</a> · <a href="#languages">Languages</a> · <a href="#library">Library</a> · <a href="#safety">Safety</a></p>
+
+---
+
+## Why repotrim?
+
+Coding agents are only as good as the context they get. Feed them a whole repository and
+you burn tokens on dependencies, lockfiles, tests, and build output. Feed them too little
+and they miss how the pieces connect.
+
+**repotrim** finds the files that matter, keeps them whole, trims their local dependencies
+to imports, types, and signatures, and packs everything into a deterministic token budget.
+It works on a single focal file or an entire repository.
+
+- **Focal files stay full** — entry points and files you choose are passed through untouched.
+- **Dependencies get trimmed** — reachable local dependencies keep signatures, types, and
+  docstrings; function bodies become `…`.
+- **Hard budget** — output never exceeds your token limit (25,000 by default).
+- **Whole-repo mode** — point it at any checkout; it walks, ranks, selects, and packs for you.
+- **Offline and deterministic** — local filesystem only, no network, byte-identical results.
+
+## Quick start
+
+```sh
 brew tap kylenguyen-cs30/tap
+brew trust kylenguyen-cs30/tap
 brew install repotrim
+
+repotrim --repo . --budget 25000
 ```
 
-Or build from source with Cargo:
+From source:
 
-```bash
-cargo install --path .
+```sh
+cargo install --git https://github.com/kylenguyen-cs30/repotrim
 ```
 
 ## Usage
 
-```bash
-# Trim one or more focal files
+```sh
+# Trim a whole repository into a Markdown context bundle
+repotrim --repo /path/to/repo
+
+# Choose a custom token budget and print the JSON ledger instead
+repotrim --repo /path/to/repo --budget 12000 --json
+
+# Or keep specific focal files in full and prune their dependencies
 repotrim src/main.rs src/lib.rs
 
-# Print the JSON token ledger instead of the Markdown bundle
-repotrim src/main.rs --json
+# JSON token ledger for focal files
+repotrim src/app.ts --json
 ```
+
+Repo mode walks the repository deterministically, prioritizes README/manifests/workflows
+and Dockerfiles, auto-selects entry-point focal files (or uses explicit `focal_files` through
+the library), prunes reachable dependencies, and fills the remaining budget in priority
+order. Files that do not fit are skipped and recorded; if no source file fits at all,
+the highest-priority source is truncated with an explicit marker.
+
+The JSON ledger looks like:
+
+```json
+{
+  "files": [
+    { "path": "README.md", "focal": true, "tokens": 312 },
+    { "path": "src/main.rs", "focal": true, "tokens": 418 },
+    { "path": "src/deps.rs", "focal": false, "tokens": 84 }
+  ],
+  "total_tokens": 814
+}
+```
+
+## Languages
+
+| Support | Languages | What happens |
+| --- | --- | --- |
+| **Deep graph + pruning** | TypeScript/JavaScript, Python, Go, Rust, C, C++, Java, C# | Resolves local imports/modules/includes. Focal files stay full; reachable dependencies keep signatures, types, imports, and docstrings. |
+| **Markup + styles** | HTML, CSS | Resolves local scripts, stylesheets, and `@import`s; content stays intact. |
+| **Generic repo coverage** | Any other source/text files | Included as deterministic raw context in repo mode, ranked by priority within the budget. |
+
+## How it works
+
+1. **Walk safely** — respects `.gitignore`; skips `.git`, `node_modules`, `vendor`, `target`,
+   `dist`, `build`, lockfiles, binary/non-UTF-8 files, and oversized files.
+2. **Select focal files** — allowlisted docs/manifests/Dockerfile/workflows rank first, then
+   entry points and shallow source files. Dependency graph resolution follows local imports.
+3. **Prune dependencies** — non-focal files are trimmed with tree-sitter to signatures and types.
+4. **Pack the budget** — greedy priority packing enforces a hard total token cap and records
+   skipped files and warnings.
+5. **Render** — Markdown with fenced code blocks, or a JSON token ledger.
+
+Defaults: **25,000-token budget**, **5,000 visited files**, **1 MiB max file size**.
+
+## Library
+
+`repotrim` is also a Rust library. The whole-repo entry point returns rendered files, the
+token ledger, skipped files, and warnings:
+
+```rust
+use std::path::Path;
+use repotrim::{RepoTrimOptions, trim_repository};
+
+let trimmed = trim_repository(
+    Path::new("."),
+    &RepoTrimOptions {
+        token_budget: 25_000,
+        ..Default::default()
+    },
+)?;
+
+print!("{}", trimmed.to_markdown());
+println!("{}", trimmed.to_ledger_json());
+```
+
+See `src/repo/mod.rs` for `RepoTrimOptions`, `TrimmedRepo`, `SkipReason`, and `RepotrimError`.
+
+## Safety
+
+- **Local only** — repotrim never makes network calls, clones repositories, or extracts archives.
+  It only reads local filesystem paths you pass it.
+- **No hidden directories** — it does not read `.git` internals, vendored/build/dependency
+  directories, lockfiles, binaries, non-UTF-8 files, or more than the visited-file cap.
+- **Budget guarantee** — `total_tokens` never exceeds the configured budget.
+- **Deterministic** — same repository and options produce the same file order and content.
 
 ## License
 
-MIT
+[MIT](./LICENSE)
