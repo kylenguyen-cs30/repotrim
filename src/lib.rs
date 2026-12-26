@@ -16,8 +16,8 @@ pub mod tokens;
 
 pub use graph::{FileNode, Graph, build_graph};
 pub use impact::{
-    ImpactError, ImpactOptions, ImpactReport, ImpactSummary, Reference, Risk, RiskKind,
-    RiskSeverity, analyze_repository_impact, render_ledger_with_impact,
+    ImpactError, ImpactOptions, ImpactReport, ImpactSummary, Reference, Risk, RiskEvidence,
+    RiskKind, RiskSeverity, ToolRun, analyze_repository_impact, render_ledger_with_impact,
 };
 pub use language::Language;
 pub use output::{OutputFile, display_path, fence_language, render_ledger, render_markdown};

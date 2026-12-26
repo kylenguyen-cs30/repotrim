@@ -35,8 +35,10 @@ It works on a single focal file or an entire repository.
   docstrings; function bodies become `…`.
 - **Hard budget** — output never exceeds your token limit (25,000 by default).
 - **Whole-repo mode** — point it at any checkout; it walks, ranks, selects, and packs for you.
-- **Impact checks** — compare a working tree against git and flag removed or changed public APIs,
-  env vars, dependencies, destructive SQL, and affected tests/call sites.
+- **Impact checks** — AST-backed reference matching and overload-safe public API diffing for
+  removed/changed APIs, env vars, dependencies, destructive SQL, and affected tests/call sites.
+- **Optional deep checks** — opt-in local toolchain diagnostics (`tsc`, `pyright`, `go build`,
+  `cargo check`, `javac`, `dotnet build`, `clang`) marked as confirmed evidence.
 - **MCP ready** — run `repotrim --mcp` as a stdio tool server for OpenCode and other MCP clients.
 - **Offline and deterministic** — local filesystem only, no network, byte-identical results.
 
@@ -111,12 +113,44 @@ files) against `HEAD` or `--base <REV>` and returns a report of potentially brea
 The report includes a severity summary and is appended to Markdown output or included under
 `"impact"` in `--json` output. Useful flags:
 
+- Every risk includes an `evidence` field: `heuristic` (tree-sitter/manifest/SQL parsing) or
+  `confirmed` (deep toolchain diagnostic).
+- Reference search is AST-based: comments/strings are ignored, import aliases are followed, and
+  overloads are matched by full signatures instead of collapsing by name.
+- Manifest parsing uses dedicated parsers (JSON, TOML, pom.xml, Gradle, go.mod, requirements);
+  destructive SQL changes are detected with a SQL parser.
+- Env-var detection runs over AST expressions (not comments/strings).
+
+Useful flags:
+
 - `--include-callers` — re-run the trim with affected caller files as focal context.
 - `--fail-on high|medium|low` — exit non-zero when risks meet the threshold (CI-friendly).
+- `--confirmed-only` — with `--fail-on`, count only toolchain-confirmed risks.
 - `--stats` — print original tokens → selected tokens and savings percentage to stderr; also included
   as `"stats"` in `--json` output.
 
 It works offline using the local git checkout and the same supported languages as repo mode.
+
+### Deep semantic checks (opt-in)
+
+```sh
+repotrim --repo . --impact --deep --allow-toolchain
+```
+
+Deep mode is disabled by default and requires both flags. It invokes local toolchains when
+available and marks their diagnostics as `evidence: "confirmed"`:
+
+- TypeScript/JS: `tsc --noEmit` (when `tsconfig.json`/`jsconfig.json` exists)
+- Python: `pyright --outputjson`
+- Go: `go build ./...` (`GOPROXY=off`, `GOSUMDB=off`, `-mod=readonly`)
+- Rust: `cargo check --message-format=json` (`CARGO_NET_OFFLINE=true`)
+- Java: `javac -proc:none` on changed files
+- C#: `dotnet build --no-restore` when a project exists
+- C/C++: `clang`/`clang++ -fsyntax-only` on changed files
+
+Toolchain runs are reported in `deep_tool_runs` (JSON and Markdown). Missing toolchains are skipped
+with a warning; network/package installs are not attempted. Deep mode is **not a security sandbox**:
+compilers may execute build scripts or proc-macros, so use it only on repositories you trust.
 
 ## MCP server
 
@@ -242,6 +276,8 @@ For token savings statistics, use `trim_repository_with_stats` to also receive `
   directories, lockfiles, binaries, non-UTF-8 files, or more than the visited-file cap.
 - **Opt-in impact analysis** — `--impact` uses the local git CLI to compare working tree changes
   against a base revision; the rest of repotrim never touches git metadata.
+- **Opt-in deep checks** — `--deep --allow-toolchain` spawns local compiler/typechecker commands;
+  use only on trusted repositories and expect toolchain-dependent diagnostics.
 - **Budget guarantee** — `total_tokens` never exceeds the configured budget.
 - **Deterministic** — same repository and options produce the same file order and content.
 

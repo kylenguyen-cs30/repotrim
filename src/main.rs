@@ -5,9 +5,9 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, anyhow};
 use clap::{Parser, ValueEnum};
 use repotrim::{
-    ImpactOptions, ImpactReport, OutputFile, RepoTrimOptions, analyze_repository_impact,
-    build_graph, count, display_path, fence_language, render_file, render_ledger, render_markdown,
-    trim_repository, trim_repository_with_stats,
+    ImpactOptions, ImpactReport, OutputFile, RepoTrimOptions, RiskEvidence,
+    analyze_repository_impact, build_graph, count, display_path, fence_language, render_file,
+    render_ledger, render_markdown, trim_repository, trim_repository_with_stats,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -55,6 +55,18 @@ struct Cli {
     #[arg(long, value_enum, requires = "impact")]
     fail_on: Option<FailOn>,
 
+    /// Use opt-in deep semantic checks with local language toolchains
+    #[arg(long, requires = "impact")]
+    deep: bool,
+
+    /// Explicitly allow --deep to spawn local language toolchains
+    #[arg(long, requires = "deep")]
+    allow_toolchain: bool,
+
+    /// Count only confirmed (toolchain-backed) risks for --fail-on
+    #[arg(long, requires = "impact")]
+    confirmed_only: bool,
+
     /// Print token savings statistics to stderr
     #[arg(long, requires = "repo")]
     stats: bool,
@@ -81,13 +93,24 @@ fn resolve_files(files: &[PathBuf]) -> Result<Vec<PathBuf>> {
         .collect()
 }
 
-fn should_fail(report: &ImpactReport, threshold: FailOn) -> bool {
-    match threshold {
-        FailOn::Never => false,
-        FailOn::High => report.summary.high > 0,
-        FailOn::Medium => report.summary.high + report.summary.medium > 0,
-        FailOn::Low => report.summary.total > 0,
+fn should_fail(report: &ImpactReport, threshold: FailOn, confirmed_only: bool) -> bool {
+    if threshold == FailOn::Never {
+        return false;
     }
+    report.risks.iter().any(|risk| {
+        if confirmed_only && risk.evidence != RiskEvidence::Confirmed {
+            return false;
+        }
+        match threshold {
+            FailOn::Never => false,
+            FailOn::High => risk.severity == repotrim::RiskSeverity::High,
+            FailOn::Medium => matches!(
+                risk.severity,
+                repotrim::RiskSeverity::High | repotrim::RiskSeverity::Medium
+            ),
+            FailOn::Low => true,
+        }
+    })
 }
 
 fn run(cli: Cli) -> Result<()> {
@@ -117,6 +140,8 @@ fn run(cli: Cli) -> Result<()> {
                 &repo,
                 &ImpactOptions {
                     base_rev: cli.base.clone(),
+                    deep: cli.deep,
+                    allow_toolchain: cli.allow_toolchain,
                     ..Default::default()
                 },
             )?)
@@ -195,7 +220,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         if let Some(report) = &impact_report
             && let Some(threshold) = cli.fail_on
-            && should_fail(report, threshold)
+            && should_fail(report, threshold, cli.confirmed_only)
         {
             return Err(anyhow!(
                 "impact check failed: {} high, {} medium, {} low risk(s)",

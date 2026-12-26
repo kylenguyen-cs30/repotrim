@@ -15,6 +15,7 @@ pub(crate) enum ApiKind {
     Constant,
     Property,
     Selector,
+    Reexport,
 }
 
 impl ApiKind {
@@ -26,6 +27,7 @@ impl ApiKind {
             Self::Constant => "constant",
             Self::Property => "property",
             Self::Selector => "selector",
+            Self::Reexport => "re-export",
         }
     }
 }
@@ -164,29 +166,82 @@ fn named_children<'tree>(node: Node<'tree>) -> Vec<Node<'tree>> {
 // TypeScript / JavaScript
 
 fn extract_typescript(path: &Path, source: &str, items: &mut Vec<ApiItem>) {
-    let Some(tree) = parse_tree(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(), source) else {
-        return;
-    };
-    // Only .ts uses the plain grammar; TSX/JSX files parse with the TSX grammar.
-    let tree = if path
+    let grammar: tree_sitter::Language = if path
         .extension()
-        .and_then(|e| e.to_str())
+        .and_then(|ext| ext.to_str())
         .is_some_and(|ext| {
             matches!(
                 ext.to_ascii_lowercase().as_str(),
                 "tsx" | "jsx" | "js" | "mjs" | "cjs"
             )
         }) {
-        parse_tree(tree_sitter_typescript::LANGUAGE_TSX.into(), source).unwrap_or(tree)
+        tree_sitter_typescript::LANGUAGE_TSX.into()
     } else {
-        tree
+        tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()
     };
-    for child in named_children(tree.root_node()) {
-        if child.kind() == "export_statement"
-            && let Some(declaration) = child.child_by_field_name("declaration")
+    let Some(tree) = parse_tree(grammar, source) else {
+        return;
+    };
+    let children = named_children(tree.root_node());
+    let mut exported_names = std::collections::BTreeSet::new();
+    for child in &children {
+        if child.kind() != "export_statement" || child.child_by_field_name("declaration").is_some()
         {
-            collect_ts_declaration(path, source, declaration, items, None);
+            continue;
         }
+        let text = text(*child, source);
+        if let Some(open) = text.find('{')
+            && let Some(close) = text[open + 1..].find('}')
+        {
+            for item in text[open + 1..open + 1 + close].split(',') {
+                let item = item.trim().trim_start_matches("type ").trim();
+                let local = item.split_whitespace().next().unwrap_or(item);
+                if !local.is_empty() && local != "default" {
+                    exported_names.insert(local.to_string());
+                }
+            }
+        } else if let Some(rest) = text.trim().strip_prefix("export default") {
+            let name = rest.trim().trim_end_matches(';').trim();
+            if name
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '$')
+                && !name.is_empty()
+            {
+                exported_names.insert(name.to_string());
+            }
+        }
+    }
+    for child in &children {
+        if child.kind() == "export_statement" {
+            if let Some(declaration) = child.child_by_field_name("declaration") {
+                collect_ts_declaration(path, source, declaration, items, None);
+            }
+        } else if ts_declared_names(*child, source)
+            .iter()
+            .any(|name| exported_names.contains(name))
+        {
+            collect_ts_declaration(path, source, *child, items, None);
+        }
+    }
+}
+
+fn ts_declared_names(node: Node, source: &str) -> Vec<String> {
+    match node.kind() {
+        "function_declaration"
+        | "generator_function_declaration"
+        | "class_declaration"
+        | "abstract_class_declaration"
+        | "interface_declaration"
+        | "type_alias_declaration"
+        | "enum_declaration" => child_by_field_text(node, source, "name")
+            .into_iter()
+            .collect(),
+        "lexical_declaration" | "variable_declaration" => named_children(node)
+            .into_iter()
+            .filter(|child| child.kind() == "variable_declarator")
+            .filter_map(|child| child_by_field_text(child, source, "name"))
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -314,9 +369,51 @@ fn extract_python(path: &Path, source: &str, items: &mut Vec<ApiItem>) {
     let Some(tree) = parse_tree(tree_sitter_python::LANGUAGE.into(), source) else {
         return;
     };
+    let exported = python_dunder_all(tree.root_node(), source);
     for child in named_children(tree.root_node()) {
-        collect_python_definition(path, source, child, None, items);
+        collect_python_definition(path, source, child, None, exported.as_ref(), items);
     }
+}
+
+fn python_dunder_all(root: Node, source: &str) -> Option<std::collections::BTreeSet<String>> {
+    for child in named_children(root) {
+        if child.kind() != "expression_statement" {
+            continue;
+        }
+        let text = text(child, source).trim();
+        let Some(rest) = text.strip_prefix("__all__") else {
+            continue;
+        };
+        let Some((_, right)) = rest.split_once('=') else {
+            continue;
+        };
+        let names: std::collections::BTreeSet<String> = quoted_strings(right).into_iter().collect();
+        if !names.is_empty() {
+            return Some(names);
+        }
+    }
+    None
+}
+
+fn quoted_strings(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\'' || ch == '"' {
+            let quote = ch;
+            let mut value = String::new();
+            for next in chars.by_ref() {
+                if next == quote {
+                    break;
+                }
+                value.push(next);
+            }
+            if !value.is_empty() {
+                out.push(value);
+            }
+        }
+    }
+    out
 }
 
 fn python_public(name: &str) -> bool {
@@ -331,6 +428,7 @@ fn collect_python_definition(
     source: &str,
     node: Node,
     parent: Option<&str>,
+    exported: Option<&std::collections::BTreeSet<String>>,
     items: &mut Vec<ApiItem>,
 ) {
     let definition = if node.kind() == "decorated_definition" {
@@ -347,6 +445,9 @@ fn collect_python_definition(
                 return;
             };
             if !python_public(&name) {
+                return;
+            }
+            if parent.is_none() && exported.is_some_and(|allowed| !allowed.contains(&name)) {
                 return;
             }
             let qualified = qualify(parent, &name);
@@ -373,6 +474,9 @@ fn collect_python_definition(
             if !python_public(&name) {
                 return;
             }
+            if parent.is_none() && exported.is_some_and(|allowed| !allowed.contains(&name)) {
+                return;
+            }
             let qualified = qualify(parent, &name);
             add_item(
                 items,
@@ -388,7 +492,14 @@ fn collect_python_definition(
                         child.kind(),
                         "function_definition" | "class_definition" | "decorated_definition"
                     ) {
-                        collect_python_definition(path, source, child, Some(&qualified), items);
+                        collect_python_definition(
+                            path,
+                            source,
+                            child,
+                            Some(&qualified),
+                            None,
+                            items,
+                        );
                     }
                 }
             }
@@ -578,6 +689,38 @@ fn collect_rust_items(path: &Path, source: &str, root: Node, items: &mut Vec<Api
                         name,
                         ApiKind::Constant,
                         node_text_clipped(child, source),
+                    );
+                }
+            }
+            "use_declaration" => {
+                if !rust_is_public(child, source) {
+                    continue;
+                }
+                let raw = normalize(text(child, source));
+                let raw = raw
+                    .trim_start_matches("pub ")
+                    .trim_start_matches("pub(crate) ")
+                    .trim_start_matches("use ")
+                    .trim_end_matches(';')
+                    .trim();
+                let name = if let Some((_, alias)) = raw.rsplit_once(" as ") {
+                    alias.trim().to_string()
+                } else {
+                    raw.rsplit("::")
+                        .next()
+                        .unwrap_or(raw)
+                        .trim_start_matches("::")
+                        .trim_matches(|ch| ch == '{' || ch == '}' || ch == ' ')
+                        .to_string()
+                };
+                if !name.is_empty() {
+                    add_item(
+                        items,
+                        child,
+                        source,
+                        name,
+                        ApiKind::Reexport,
+                        clip(raw.to_string()),
                     );
                 }
             }

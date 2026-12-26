@@ -149,6 +149,18 @@ fn tool_definitions() -> Vec<Value> {
                         "type": "integer",
                         "description": "Maximum reference sites recorded per risk (default 10)."
                     },
+                    "deep": {
+                        "type": "boolean",
+                        "description": "Enable opt-in deep semantic checks using local toolchains."
+                    },
+                    "allow_toolchain": {
+                        "type": "boolean",
+                        "description": "Explicitly allow deep mode to spawn local compiler/typechecker commands."
+                    },
+                    "tool_timeout_secs": {
+                        "type": "integer",
+                        "description": "Timeout in seconds for each deep toolchain command (default 60)."
+                    },
                     "format": {
                         "type": "string",
                         "enum": ["markdown", "json"],
@@ -274,6 +286,19 @@ fn call_impact(arguments: &Value) -> Value {
             "max_references_per_risk",
             options.max_references_per_risk,
         )?;
+        options.deep = arguments
+            .get("deep")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        options.allow_toolchain = arguments
+            .get("allow_toolchain")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        options.tool_timeout_secs = optional_usize(
+            arguments,
+            "tool_timeout_secs",
+            options.tool_timeout_secs as usize,
+        )? as u64;
         let report =
             analyze_repository_impact(&root, &options).map_err(|error| error.to_string())?;
         Ok(if format_arg(arguments) == "json" {

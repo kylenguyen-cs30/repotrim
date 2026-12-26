@@ -6,7 +6,10 @@
 //! local references that may be affected.
 
 mod api;
+mod deep;
+mod refs;
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -21,13 +24,14 @@ use crate::repo::walk::walk_repository;
 use crate::repo::{DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_VISITED_FILES, RepoTrimOptions};
 
 use api::{ApiItem, ApiKind, extract_api};
+use refs::{FileRefs, extract_file_refs};
 
 /// Default maximum number of changed files analyzed in one impact run.
 pub const DEFAULT_MAX_CHANGED_FILES: usize = 500;
 /// Default maximum number of local references recorded per risk.
 pub const DEFAULT_MAX_REFERENCES_PER_RISK: usize = 10;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RiskSeverity {
     High,
@@ -45,7 +49,7 @@ impl RiskSeverity {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RiskKind {
     PublicSymbolRemoved,
@@ -56,6 +60,7 @@ pub enum RiskKind {
     DependencyRemoved,
     DependencyVersionChanged,
     SqlSchemaChanged,
+    DiagnosticError,
 }
 
 impl RiskKind {
@@ -69,6 +74,26 @@ impl RiskKind {
             Self::DependencyRemoved => "dependency_removed",
             Self::DependencyVersionChanged => "dependency_version_changed",
             Self::SqlSchemaChanged => "sql_schema_changed",
+            Self::DiagnosticError => "diagnostic_error",
+        }
+    }
+}
+
+/// How a risk was established.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RiskEvidence {
+    /// Tree-sitter / manifest / pattern based heuristic.
+    Heuristic,
+    /// Confirmed by an opt-in language toolchain diagnostic.
+    Confirmed,
+}
+
+impl RiskEvidence {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Heuristic => "heuristic",
+            Self::Confirmed => "confirmed",
         }
     }
 }
@@ -86,6 +111,7 @@ pub struct Reference {
 pub struct Risk {
     pub kind: RiskKind,
     pub severity: RiskSeverity,
+    pub evidence: RiskEvidence,
     pub path: String,
     pub symbol: String,
     pub symbol_kind: String,
@@ -108,6 +134,15 @@ pub struct ImpactSummary {
     pub affected_tests: usize,
 }
 
+/// One opt-in toolchain check attempted during deep analysis.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ToolRun {
+    pub tool: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
 /// Result of an impact analysis pass.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ImpactReport {
@@ -117,6 +152,7 @@ pub struct ImpactReport {
     pub checked_files: usize,
     pub changed_files: usize,
     pub warnings: Vec<String>,
+    pub deep_tool_runs: Vec<ToolRun>,
 }
 
 impl ImpactReport {
@@ -145,6 +181,7 @@ impl ImpactReport {
                     output.push_str(&format!("- `{test}`\n"));
                 }
             }
+            append_deep_tool_runs(&mut output, &self.deep_tool_runs);
             return output;
         }
         let plural = if self.risks.len() == 1 { "" } else { "s" };
@@ -162,8 +199,9 @@ impl ImpactReport {
         ));
         for risk in &self.risks {
             output.push_str(&format!(
-                "\n### {} · `{}` in `{}`\n\n{}\n",
+                "\n### {} · {} · `{}` in `{}`\n\n{}\n",
                 risk.severity.as_str(),
+                risk.evidence.as_str(),
                 risk.symbol,
                 risk.path,
                 risk.message
@@ -192,6 +230,7 @@ impl ImpactReport {
                 output.push_str(&format!("- `{test}`\n"));
             }
         }
+        append_deep_tool_runs(&mut output, &self.deep_tool_runs);
         output
     }
 
@@ -214,6 +253,12 @@ pub struct ImpactOptions {
     pub max_file_bytes: usize,
     /// Maximum files visited while building the local reference index.
     pub max_visited_files: usize,
+    /// Opt-in deep semantic checks using local language toolchains.
+    pub deep: bool,
+    /// Explicit permission required before deep mode spawns local toolchains.
+    pub allow_toolchain: bool,
+    /// Timeout in seconds for each toolchain command.
+    pub tool_timeout_secs: u64,
 }
 
 impl Default for ImpactOptions {
@@ -224,6 +269,9 @@ impl Default for ImpactOptions {
             max_references_per_risk: DEFAULT_MAX_REFERENCES_PER_RISK,
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
             max_visited_files: DEFAULT_MAX_VISITED_FILES,
+            deep: false,
+            allow_toolchain: false,
+            tool_timeout_secs: 60,
         }
     }
 }
@@ -281,25 +329,40 @@ pub fn analyze_repository_impact(
         a_path.cmp(b_path)
     });
 
-    let reference_files = collect_reference_files(&root, options);
+    let reference_index = ReferenceIndex::new(collect_reference_files(&root, options));
     let mut risks = Vec::new();
     for change in &changes {
-        analyze_change(change, &reference_files, options, &mut risks);
+        analyze_change(change, &reference_index, options, &mut risks);
+    }
+    let mut deep_tool_runs = Vec::new();
+    if options.deep {
+        if options.allow_toolchain {
+            let deep_risks =
+                deep::run_deep_checks(&root, &changes, options, &mut deep_tool_runs, &mut warnings);
+            risks.extend(deep_risks);
+        } else {
+            warnings.push(
+                "deep impact analysis requested but --allow-toolchain was not set; skipping toolchains"
+                    .to_string(),
+            );
+        }
     }
     risks.sort_by(|a, b| {
         (
             severity_rank(&a.severity),
             a.path.as_str(),
             a.symbol.as_str(),
+            a.message.as_str(),
         )
             .cmp(&(
                 severity_rank(&b.severity),
                 b.path.as_str(),
                 b.symbol.as_str(),
+                b.message.as_str(),
             ))
     });
 
-    let affected_tests = compute_affected_tests(&risks, &changes, &reference_files);
+    let affected_tests = compute_affected_tests(&risks, &changes, &reference_index);
     let high = risks
         .iter()
         .filter(|risk| risk.severity == RiskSeverity::High)
@@ -335,6 +398,7 @@ pub fn analyze_repository_impact(
         checked_files: changes.len(),
         changed_files: changes.len(),
         warnings,
+        deep_tool_runs,
     })
 }
 
@@ -349,6 +413,22 @@ pub fn render_ledger_with_impact(files: &[OutputFile], report: &ImpactReport) ->
         );
     }
     serde_json::to_string_pretty(&ledger).expect("ledger serialization cannot fail")
+}
+
+fn append_deep_tool_runs(output: &mut String, runs: &[ToolRun]) {
+    if runs.is_empty() {
+        return;
+    }
+    output.push_str("\n**Deep checks**\n\n");
+    for run in runs {
+        match &run.message {
+            Some(message) => output.push_str(&format!(
+                "- `{}` — {} — {}\n",
+                run.tool, run.status, message
+            )),
+            None => output.push_str(&format!("- `{}` — {}\n", run.tool, run.status)),
+        }
+    }
 }
 
 fn severity_rank(severity: &RiskSeverity) -> u8 {
@@ -523,9 +603,99 @@ fn collect_reference_files(root: &Path, options: &ImpactOptions) -> Vec<(String,
     }
 }
 
+struct ReferenceIndex {
+    files: Vec<(String, String)>,
+    cache: RefCell<HashMap<String, Option<FileRefs>>>,
+}
+
+impl ReferenceIndex {
+    fn new(files: Vec<(String, String)>) -> Self {
+        Self {
+            files,
+            cache: RefCell::new(HashMap::new()),
+        }
+    }
+
+    fn files(&self) -> &[(String, String)] {
+        &self.files
+    }
+
+    fn file_refs(&self, path: &str, content: &str) -> Option<FileRefs> {
+        if let Some(cached) = self.cache.borrow().get(path).cloned() {
+            return cached;
+        }
+        let parsed = extract_file_refs(Path::new(path), content);
+        self.cache
+            .borrow_mut()
+            .insert(path.to_string(), parsed.clone());
+        parsed
+    }
+
+    fn find_references(
+        &self,
+        symbol: &str,
+        symbol_kind: &str,
+        skip_path: Option<&str>,
+        max: usize,
+    ) -> Vec<Reference> {
+        if max == 0 {
+            return Vec::new();
+        }
+        let token = base_token(symbol);
+        if token.is_empty() {
+            return Vec::new();
+        }
+        let use_ast = !matches!(
+            symbol_kind,
+            "environment variable" | "selector" | "sql" | "dependency"
+        );
+        let mut references = Vec::new();
+        let mut seen: BTreeSet<(String, usize)> = BTreeSet::new();
+        for (path, content) in &self.files {
+            if skip_path.is_some_and(|skip| skip == path) {
+                continue;
+            }
+            if use_ast && let Some(refs) = self.file_refs(path, content) {
+                let mut targets = vec![token.clone()];
+                if let Some(aliases) = refs.aliases.get(&token) {
+                    targets.extend(aliases.iter().cloned());
+                }
+                for occurrence in &refs.occurrences {
+                    if targets.iter().any(|target| target == &occurrence.token)
+                        && seen.insert((path.clone(), occurrence.line))
+                    {
+                        references.push(Reference {
+                            path: path.clone(),
+                            line: occurrence.line,
+                            snippet: occurrence.snippet.clone(),
+                        });
+                        if references.len() >= max {
+                            return references;
+                        }
+                    }
+                }
+            } else {
+                for (index, line) in content.lines().enumerate() {
+                    if contains_identifier(line, &token) && seen.insert((path.clone(), index + 1)) {
+                        references.push(Reference {
+                            path: path.clone(),
+                            line: index + 1,
+                            snippet: clip_snippet(line.trim()),
+                        });
+                        if references.len() >= max {
+                            return references;
+                        }
+                    }
+                }
+            }
+        }
+        references
+    }
+}
+
 fn analyze_change(
     change: &Change,
-    reference_files: &[(String, String)],
+    index: &ReferenceIndex,
     options: &ImpactOptions,
     risks: &mut Vec<Risk>,
 ) {
@@ -535,7 +705,7 @@ fn analyze_change(
         .or(change.old_path.as_deref())
         .unwrap_or("");
     analyze_manifest_change(change, display_path, risks);
-    analyze_env_var_change(change, display_path, reference_files, options, risks);
+    analyze_env_var_change(change, display_path, index, options, risks);
     analyze_sql_change(change, display_path, risks);
 
     let language_path = change
@@ -557,116 +727,168 @@ fn analyze_change(
         (Some(new_path), Some(content)) => extract_api(Path::new(new_path), content),
         _ => Vec::new(),
     };
-    let old_by_name: HashMap<&str, &ApiItem> = old_items
-        .iter()
-        .map(|item| (item.name.as_str(), item))
-        .collect();
-    let new_by_name: HashMap<&str, &ApiItem> = new_items
-        .iter()
-        .map(|item| (item.name.as_str(), item))
-        .collect();
+    let mut old_groups: BTreeMap<&str, Vec<&ApiItem>> = BTreeMap::new();
+    for item in &old_items {
+        old_groups.entry(item.name.as_str()).or_default().push(item);
+    }
+    let mut new_groups: BTreeMap<&str, Vec<&ApiItem>> = BTreeMap::new();
+    for item in &new_items {
+        new_groups.entry(item.name.as_str()).or_default().push(item);
+    }
 
-    for (name, old) in &old_by_name {
-        let Some(new) = new_by_name.get(name) else {
-            let is_selector = old.kind == ApiKind::Selector;
-            let severity = if is_selector {
-                RiskSeverity::Medium
+    for (name, olds) in old_groups {
+        let news = new_groups.get(name).cloned().unwrap_or_default();
+        let mut used = vec![false; news.len()];
+        let mut unmatched_old = Vec::new();
+        for old in olds {
+            if let Some(pos) = news.iter().enumerate().position(|(i, candidate)| {
+                !used[i] && candidate.kind == old.kind && candidate.signature == old.signature
+            }) {
+                used[pos] = true;
             } else {
-                RiskSeverity::High
-            };
-            let kind = if is_selector {
-                RiskKind::CssSelectorRemoved
-            } else {
-                RiskKind::PublicSymbolRemoved
-            };
-            let references = find_references(
-                reference_files,
-                &old.name,
-                Some(display_path),
-                options.max_references_per_risk,
-            );
-            risks.push(Risk {
-                kind,
-                severity,
-                path: display_path.to_string(),
-                symbol: old.name.clone(),
-                symbol_kind: old.kind.as_str().to_string(),
-                message: format!(
-                    "Removed public {} `{}` from `{}`.",
-                    old.kind.as_str(),
-                    old.name,
-                    display_path
-                ),
-                before: Some(old.signature.clone()),
-                after: None,
-                references,
-            });
-            continue;
-        };
-        if new.kind != old.kind {
-            let references = find_references(
-                reference_files,
-                &old.name,
-                Some(display_path),
-                options.max_references_per_risk,
-            );
-            risks.push(Risk {
-                kind: RiskKind::PublicSymbolKindChanged,
-                severity: RiskSeverity::High,
-                path: display_path.to_string(),
-                symbol: old.name.clone(),
-                symbol_kind: old.kind.as_str().to_string(),
-                message: format!(
-                    "Public API `{}` changed kind from {} to {} in `{}`.",
-                    old.name,
-                    old.kind.as_str(),
-                    new.kind.as_str(),
-                    display_path
-                ),
-                before: Some(old.signature.clone()),
-                after: Some(new.signature.clone()),
-                references,
-            });
-            continue;
+                unmatched_old.push(old);
+            }
         }
-        if new.signature != old.signature {
-            let severity = match old.kind {
-                ApiKind::Type | ApiKind::Function | ApiKind::Method | ApiKind::Property => {
-                    RiskSeverity::High
-                }
-                ApiKind::Constant | ApiKind::Selector => RiskSeverity::Medium,
-            };
-            let references = find_references(
-                reference_files,
-                &old.name,
-                Some(display_path),
-                options.max_references_per_risk,
-            );
-            risks.push(Risk {
-                kind: RiskKind::PublicSignatureChanged,
-                severity,
-                path: display_path.to_string(),
-                symbol: old.name.clone(),
-                symbol_kind: old.kind.as_str().to_string(),
-                message: format!(
-                    "Public {} `{}` changed signature in `{}`.",
+        for old in unmatched_old {
+            let same_kind = news
+                .iter()
+                .enumerate()
+                .find(|(i, candidate)| !used[*i] && candidate.kind == old.kind)
+                .map(|(i, _)| i);
+            let any_kind = news
+                .iter()
+                .enumerate()
+                .find(|(i, _)| !used[*i])
+                .map(|(i, _)| i);
+            if let Some(pos) = same_kind {
+                used[pos] = true;
+                let new = news[pos];
+                let severity = match old.kind {
+                    ApiKind::Type
+                    | ApiKind::Function
+                    | ApiKind::Method
+                    | ApiKind::Property
+                    | ApiKind::Reexport => RiskSeverity::High,
+                    ApiKind::Constant | ApiKind::Selector => RiskSeverity::Medium,
+                };
+                let references = index.find_references(
+                    &old.name,
                     old.kind.as_str(),
-                    old.name,
-                    display_path
-                ),
-                before: Some(old.signature.clone()),
-                after: Some(new.signature.clone()),
-                references,
-            });
+                    Some(display_path),
+                    options.max_references_per_risk,
+                );
+                risks.push(Risk {
+                    kind: RiskKind::PublicSignatureChanged,
+                    severity,
+                    evidence: RiskEvidence::Heuristic,
+                    path: display_path.to_string(),
+                    symbol: old.name.clone(),
+                    symbol_kind: old.kind.as_str().to_string(),
+                    message: format!(
+                        "Public {} `{}` changed signature in `{}`.",
+                        old.kind.as_str(),
+                        old.name,
+                        display_path
+                    ),
+                    before: Some(old.signature.clone()),
+                    after: Some(new.signature.clone()),
+                    references,
+                });
+            } else if let Some(pos) = any_kind {
+                used[pos] = true;
+                let new = news[pos];
+                let references = index.find_references(
+                    &old.name,
+                    old.kind.as_str(),
+                    Some(display_path),
+                    options.max_references_per_risk,
+                );
+                risks.push(Risk {
+                    kind: RiskKind::PublicSymbolKindChanged,
+                    severity: RiskSeverity::High,
+                    evidence: RiskEvidence::Heuristic,
+                    path: display_path.to_string(),
+                    symbol: old.name.clone(),
+                    symbol_kind: old.kind.as_str().to_string(),
+                    message: format!(
+                        "Public API `{}` changed kind from {} to {} in `{}`.",
+                        old.name,
+                        old.kind.as_str(),
+                        new.kind.as_str(),
+                        display_path
+                    ),
+                    before: Some(old.signature.clone()),
+                    after: Some(new.signature.clone()),
+                    references,
+                });
+            } else {
+                let is_selector = old.kind == ApiKind::Selector;
+                let severity = if is_selector {
+                    RiskSeverity::Medium
+                } else {
+                    RiskSeverity::High
+                };
+                let kind = if is_selector {
+                    RiskKind::CssSelectorRemoved
+                } else {
+                    RiskKind::PublicSymbolRemoved
+                };
+                let references = index.find_references(
+                    &old.name,
+                    old.kind.as_str(),
+                    Some(display_path),
+                    options.max_references_per_risk,
+                );
+                risks.push(Risk {
+                    kind,
+                    severity,
+                    evidence: RiskEvidence::Heuristic,
+                    path: display_path.to_string(),
+                    symbol: old.name.clone(),
+                    symbol_kind: old.kind.as_str().to_string(),
+                    message: format!(
+                        "Removed public {} `{}` from `{}`.",
+                        old.kind.as_str(),
+                        old.name,
+                        display_path
+                    ),
+                    before: Some(old.signature.clone()),
+                    after: None,
+                    references,
+                });
+            }
         }
     }
+}
+
+fn contains_identifier(line: &str, token: &str) -> bool {
+    let bytes = line.as_bytes();
+    let token_bytes = token.as_bytes();
+    if token_bytes.is_empty() || token_bytes.len() > bytes.len() {
+        return false;
+    }
+    let is_ident = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let mut start = 0usize;
+    while start + token_bytes.len() <= bytes.len() {
+        if &bytes[start..start + token_bytes.len()] == token_bytes {
+            let before_ok = start == 0 || !is_ident(bytes[start - 1]);
+            let after_pos = start + token_bytes.len();
+            let after_ok = after_pos == bytes.len() || !is_ident(bytes[after_pos]);
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+        start += 1;
+    }
+    false
 }
 
 fn compute_affected_tests(
     risks: &[Risk],
     changes: &[Change],
-    files: &[(String, String)],
+    index: &ReferenceIndex,
 ) -> Vec<String> {
+    let files = index.files();
     if risks.is_empty() {
         return Vec::new();
     }
@@ -765,6 +987,7 @@ fn analyze_manifest_change(change: &Change, display_path: &str, risks: &mut Vec<
                 risks.push(Risk {
                     kind: RiskKind::DependencyRemoved,
                     severity: RiskSeverity::High,
+                    evidence: RiskEvidence::Heuristic,
                     path: display_path.to_string(),
                     symbol: name.clone(),
                     symbol_kind: "dependency".to_string(),
@@ -778,6 +1001,7 @@ fn analyze_manifest_change(change: &Change, display_path: &str, risks: &mut Vec<
                 risks.push(Risk {
                     kind: RiskKind::DependencyVersionChanged,
                     severity: RiskSeverity::Medium,
+                    evidence: RiskEvidence::Heuristic,
                     path: display_path.to_string(),
                     symbol: name.clone(),
                     symbol_kind: "dependency".to_string(),
@@ -798,132 +1022,307 @@ fn analyze_manifest_change(change: &Change, display_path: &str, risks: &mut Vec<
 fn is_manifest_name(file_name: &str) -> bool {
     matches!(
         file_name,
-        "package.json" | "cargo.toml" | "go.mod" | "pyproject.toml" | "pipfile" | "setup.cfg"
+        "package.json"
+            | "cargo.toml"
+            | "go.mod"
+            | "pyproject.toml"
+            | "pipfile"
+            | "pom.xml"
+            | "build.gradle"
+            | "build.gradle.kts"
+            | "setup.cfg"
     ) || (file_name.starts_with("requirements") && file_name.ends_with(".txt"))
 }
 
 fn extract_dependencies(file_name: &str, content: &str) -> BTreeMap<String, String> {
-    let mut deps = BTreeMap::new();
     match file_name {
-        "package.json" => {
-            let Ok(value) = serde_json::from_str::<serde_json::Value>(content) else {
-                return deps;
-            };
+        "package.json" => extract_package_json_dependencies(content),
+        "cargo.toml" => extract_toml_dependencies(content, TomlKind::Cargo),
+        "pyproject.toml" => extract_toml_dependencies(content, TomlKind::Pyproject),
+        "pipfile" => extract_toml_dependencies(content, TomlKind::Pipfile),
+        "pom.xml" => extract_pom_dependencies(content),
+        "build.gradle" | "build.gradle.kts" => extract_gradle_dependencies(content),
+        "go.mod" => extract_gomod_dependencies(content),
+        "setup.cfg" => extract_setup_cfg_dependencies(content),
+        _ if file_name.starts_with("requirements") => extract_requirements_dependencies(content),
+        _ => BTreeMap::new(),
+    }
+}
+
+fn extract_package_json_dependencies(content: &str) -> BTreeMap<String, String> {
+    let mut deps = BTreeMap::new();
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(content) else {
+        return deps;
+    };
+    for section in [
+        "dependencies",
+        "devDependencies",
+        "peerDependencies",
+        "optionalDependencies",
+    ] {
+        if let Some(map) = value.get(section).and_then(|value| value.as_object()) {
+            for (name, version) in map {
+                let version = version
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| version.to_string());
+                deps.insert(name.clone(), format!("{section}: {version}"));
+            }
+        }
+    }
+    deps
+}
+
+enum TomlKind {
+    Cargo,
+    Pyproject,
+    Pipfile,
+}
+
+fn extract_toml_dependencies(content: &str, kind: TomlKind) -> BTreeMap<String, String> {
+    let mut deps = BTreeMap::new();
+    let Ok(table) = toml::from_str::<toml::Table>(content) else {
+        return deps;
+    };
+    let value = toml::Value::Table(table);
+    match kind {
+        TomlKind::Cargo => {
             for section in [
                 "dependencies",
-                "devDependencies",
-                "peerDependencies",
-                "optionalDependencies",
+                "dev-dependencies",
+                "build-dependencies",
+                "workspace.dependencies",
             ] {
-                if let Some(map) = value.get(section).and_then(|value| value.as_object()) {
-                    for (name, version) in map {
-                        let version = version
-                            .as_str()
-                            .map(str::to_string)
-                            .unwrap_or_else(|| version.to_string());
+                if let Some(table) = value
+                    .get("workspace")
+                    .and_then(|workspace| workspace.get("dependencies"))
+                    .and_then(toml::Value::as_table)
+                    .filter(|_| section == "workspace.dependencies")
+                {
+                    for (name, version) in table {
+                        deps.insert(name.clone(), format!("workspace: {version}"));
+                    }
+                }
+                let path: Vec<&str> = section.split('.').collect();
+                let mut current = &value;
+                let mut found = true;
+                for part in &path {
+                    match current.get(*part) {
+                        Some(next) => current = next,
+                        None => {
+                            found = false;
+                            break;
+                        }
+                    }
+                }
+                if found && let Some(table) = current.as_table() {
+                    for (name, version) in table {
                         deps.insert(name.clone(), format!("{section}: {version}"));
                     }
                 }
             }
         }
-        "cargo.toml" | "pyproject.toml" | "pipfile" => {
-            let mut section = String::new();
-            let mut in_pyproject_dependencies = false;
-            for line in content.lines() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() || trimmed.starts_with('#') {
-                    continue;
+        TomlKind::Pyproject => {
+            if let Some(items) = value
+                .get("project")
+                .and_then(|project| project.get("dependencies"))
+                .and_then(toml::Value::as_array)
+            {
+                for item in items {
+                    if let Some(spec) = item.as_str() {
+                        insert_requirement(&mut deps, spec);
+                    }
                 }
-                if trimmed.starts_with('[') && trimmed.ends_with(']') {
-                    section = trimmed.trim_matches(['[', ']']).trim().to_ascii_lowercase();
-                    in_pyproject_dependencies = false;
-                    continue;
-                }
-                if file_name == "pyproject.toml" {
-                    if trimmed.to_ascii_lowercase().starts_with("dependencies")
-                        && trimmed.contains('[')
-                    {
-                        in_pyproject_dependencies = !trimmed.contains(']');
-                        if let Some((_, rest)) = trimmed.split_once('[') {
-                            for spec in quoted_items(rest) {
-                                insert_requirement(&mut deps, &spec);
+            }
+            if let Some(optional) = value
+                .get("project")
+                .and_then(|project| project.get("optional-dependencies"))
+                .and_then(toml::Value::as_table)
+            {
+                for (group, items) in optional {
+                    if let Some(items) = items.as_array() {
+                        for item in items {
+                            if let Some(spec) = item.as_str() {
+                                let mut group_deps = BTreeMap::new();
+                                insert_requirement(&mut group_deps, spec);
+                                for (name, version) in group_deps {
+                                    deps.insert(name, format!("optional.{group}: {version}"));
+                                }
                             }
                         }
-                        continue;
-                    }
-                    if in_pyproject_dependencies {
-                        if trimmed.starts_with(']') {
-                            in_pyproject_dependencies = false;
-                            continue;
-                        }
-                        for spec in quoted_items(trimmed) {
-                            insert_requirement(&mut deps, &spec);
-                        }
-                        continue;
-                    }
-                    if !section.ends_with("dependencies") {
-                        continue;
                     }
                 }
-                if file_name == "cargo.toml"
-                    && !(section.ends_with("dependencies") || section == "workspace.dependencies")
-                {
-                    continue;
-                }
-                if file_name == "pipfile" && section != "packages" && section != "dev-packages" {
-                    continue;
-                }
-                if let Some((name, value)) = trimmed.split_once('=') {
-                    let name = name.trim().trim_matches(['"', '\'']);
-                    let value = value.trim().trim_end_matches(',');
-                    if !name.is_empty() && !value.is_empty() {
-                        deps.insert(name.to_string(), format!("{section}: {value}"));
+            }
+            if let Some(poetry) = value
+                .get("tool")
+                .and_then(|tool| tool.get("poetry"))
+                .and_then(|poetry| poetry.get("dependencies"))
+                .and_then(toml::Value::as_table)
+            {
+                for (name, version) in poetry {
+                    if name != "python" {
+                        deps.insert(name.clone(), format!("poetry: {version}"));
                     }
                 }
             }
         }
-        "go.mod" => {
-            let mut in_require = false;
-            for line in content.lines() {
-                let trimmed = line.split("//").next().unwrap_or("").trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if trimmed.starts_with("require (") {
-                    in_require = true;
-                    continue;
-                }
-                if in_require && trimmed == ")" {
-                    in_require = false;
-                    continue;
-                }
-                let entry = if let Some(rest) = trimmed.strip_prefix("require ") {
-                    if rest.trim_start().starts_with('(') {
-                        in_require = true;
-                        continue;
+        TomlKind::Pipfile => {
+            for section in ["packages", "dev-packages"] {
+                if let Some(table) = value.get(section).and_then(toml::Value::as_table) {
+                    for (name, version) in table {
+                        deps.insert(name.clone(), format!("{section}: {version}"));
                     }
-                    rest.trim()
-                } else if in_require {
-                    trimmed
-                } else {
-                    continue;
-                };
-                let parts: Vec<&str> = entry.split_whitespace().collect();
-                if parts.len() >= 2 {
-                    deps.insert(parts[0].to_string(), parts[1].to_string());
                 }
             }
         }
-        _ if file_name.starts_with("requirements") => {
-            for line in content.lines() {
-                let trimmed = line.split('#').next().unwrap_or("").trim();
-                if trimmed.is_empty() || trimmed.starts_with('-') {
-                    continue;
+    }
+    deps
+}
+
+fn extract_pom_dependencies(content: &str) -> BTreeMap<String, String> {
+    use quick_xml::events::Event;
+    let mut deps = BTreeMap::new();
+    let mut reader = quick_xml::Reader::from_str(content);
+    let mut in_dependency = false;
+    let mut current_tag = String::new();
+    let mut group_id = String::new();
+    let mut artifact_id = String::new();
+    let mut version = String::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(event)) => {
+                let name = event.name().as_ref().to_string();
+                if name == "dependency" {
+                    in_dependency = true;
+                    group_id.clear();
+                    artifact_id.clear();
+                    version.clear();
+                } else if in_dependency {
+                    current_tag = name;
                 }
-                insert_requirement(&mut deps, trimmed);
+            }
+            Ok(Event::Text(event)) if in_dependency && !current_tag.is_empty() => {
+                let text = event
+                    .xml_content(quick_xml::XmlVersion::default())
+                    .trim()
+                    .to_string();
+                match current_tag.as_str() {
+                    "groupId" => group_id = text,
+                    "artifactId" => artifact_id = text,
+                    "version" => version = text,
+                    _ => {}
+                }
+            }
+            Ok(Event::End(event)) => {
+                let name = event.name().as_ref().to_string();
+                if name == "dependency" {
+                    if !artifact_id.is_empty() {
+                        deps.insert(artifact_id.clone(), format!("{}:{}", group_id, version));
+                    }
+                    in_dependency = false;
+                    current_tag.clear();
+                } else if name == current_tag {
+                    current_tag.clear();
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    deps
+}
+
+fn extract_gradle_dependencies(content: &str) -> BTreeMap<String, String> {
+    let mut deps = BTreeMap::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") || trimmed.starts_with('*') || trimmed.is_empty() {
+            continue;
+        }
+        for item in quoted_items(trimmed) {
+            let parts: Vec<&str> = item.split(':').collect();
+            if parts.len() >= 2 {
+                let artifact = parts[1].trim();
+                if !artifact.is_empty() {
+                    deps.insert(artifact.to_string(), item);
+                }
             }
         }
-        _ => {}
+    }
+    deps
+}
+
+fn extract_gomod_dependencies(content: &str) -> BTreeMap<String, String> {
+    let mut deps = BTreeMap::new();
+    let mut in_require = false;
+    for line in content.lines() {
+        let trimmed = line.split("//").next().unwrap_or("").trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("require (") {
+            in_require = true;
+            continue;
+        }
+        if in_require && trimmed == ")" {
+            in_require = false;
+            continue;
+        }
+        let entry = if let Some(rest) = trimmed.strip_prefix("require ") {
+            if rest.trim_start().starts_with('(') {
+                in_require = true;
+                continue;
+            }
+            rest.trim()
+        } else if in_require {
+            trimmed
+        } else {
+            continue;
+        };
+        let parts: Vec<&str> = entry.split_whitespace().collect();
+        if parts.len() >= 2 {
+            deps.insert(parts[0].to_string(), parts[1].to_string());
+        }
+    }
+    deps
+}
+
+fn extract_setup_cfg_dependencies(content: &str) -> BTreeMap<String, String> {
+    let mut deps = BTreeMap::new();
+    let mut in_install_requires = false;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with('[') {
+            in_install_requires = false;
+            continue;
+        }
+        if lower.starts_with("install_requires") {
+            in_install_requires = !trimmed.contains(']');
+            if let Some((_, rest)) = trimmed.split_once('=') {
+                for spec in rest.split(',') {
+                    insert_requirement(&mut deps, spec.trim());
+                }
+            }
+            continue;
+        }
+        if in_install_requires {
+            for spec in trimmed.split(',') {
+                insert_requirement(&mut deps, spec.trim());
+            }
+        }
+    }
+    deps
+}
+
+fn extract_requirements_dependencies(content: &str) -> BTreeMap<String, String> {
+    let mut deps = BTreeMap::new();
+    for line in content.lines() {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        if trimmed.is_empty() || trimmed.starts_with('-') {
+            continue;
+        }
+        insert_requirement(&mut deps, trimmed);
     }
     deps
 }
@@ -974,7 +1373,7 @@ fn insert_requirement(deps: &mut BTreeMap<String, String>, spec: &str) {
 fn analyze_env_var_change(
     change: &Change,
     display_path: &str,
-    files: &[(String, String)],
+    index: &ReferenceIndex,
     options: &ImpactOptions,
     risks: &mut Vec<Risk>,
 ) {
@@ -983,18 +1382,24 @@ fn analyze_env_var_change(
     if old_content == new_content {
         return;
     }
-    let old_vars = extract_env_vars(old_content);
-    let new_vars = extract_env_vars(new_content);
+    let language_path = change
+        .new_path
+        .as_deref()
+        .or(change.old_path.as_deref())
+        .map(Path::new);
+    let old_vars = extract_env_vars(language_path, old_content);
+    let new_vars = extract_env_vars(language_path, new_content);
     for var in old_vars.difference(&new_vars) {
-        let references = find_references(
-            files,
+        let references = index.find_references(
             var,
+            "environment variable",
             Some(display_path),
             options.max_references_per_risk,
         );
         risks.push(Risk {
             kind: RiskKind::EnvVarRemoved,
             severity: RiskSeverity::Medium,
+            evidence: RiskEvidence::Heuristic,
             path: display_path.to_string(),
             symbol: var.clone(),
             symbol_kind: "environment variable".to_string(),
@@ -1009,7 +1414,52 @@ fn analyze_env_var_change(
     }
 }
 
-fn extract_env_vars(source: &str) -> BTreeSet<String> {
+fn extract_env_vars(path: Option<&Path>, source: &str) -> BTreeSet<String> {
+    let mut vars = BTreeSet::new();
+    let language = path.and_then(Language::detect);
+    if let Some(language) = language
+        && let Some(grammar) = refs::language_grammar(language)
+        && let Some(tree) = parse_tree(grammar, source)
+    {
+        collect_env_vars_from_ast(tree.root_node(), source, &mut vars);
+        return vars;
+    }
+    extract_env_vars_from_text(source, &mut vars);
+    vars
+}
+
+fn parse_tree(grammar: tree_sitter::Language, source: &str) -> Option<tree_sitter::Tree> {
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&grammar).ok()?;
+    parser.parse(source, None)
+}
+
+fn collect_env_vars_from_ast(node: tree_sitter::Node, source: &str, vars: &mut BTreeSet<String>) {
+    let kind = node.kind();
+    if kind == "comment" || kind.ends_with("_comment") {
+        return;
+    }
+    let is_expr = kind.contains("expression")
+        || matches!(
+            kind,
+            "attribute"
+                | "call"
+                | "selector_expression"
+                | "invocation_expression"
+                | "method_invocation"
+                | "field_expression"
+                | "macro_invocation"
+        );
+    if is_expr && let Some(text) = source.get(node.byte_range()) {
+        extract_env_vars_from_text(text, vars);
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        collect_env_vars_from_ast(child, source, vars);
+    }
+}
+
+fn extract_env_vars_from_text(source: &str, vars: &mut BTreeSet<String>) {
     const PATTERNS: &[(&str, bool)] = &[
         ("process.env.", true),
         ("import.meta.env.", true),
@@ -1019,9 +1469,9 @@ fn extract_env_vars(source: &str) -> BTreeSet<String> {
         ("std::env::var(", false),
         ("env::var(", false),
         ("os.Getenv(", false),
+        ("System.getenv(", false),
         ("Environment.GetEnvironmentVariable(", false),
     ];
-    let mut vars = BTreeSet::new();
     for line in source.lines() {
         for (pattern, bare_identifier) in PATTERNS {
             let mut rest = line;
@@ -1050,7 +1500,6 @@ fn extract_env_vars(source: &str) -> BTreeSet<String> {
             }
         }
     }
-    vars
 }
 
 fn take_quoted(input: &str) -> Option<String> {
@@ -1068,12 +1517,58 @@ fn normalize_whitespace(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn parse_sql_statements(source: &str) -> Option<Vec<String>> {
+    use sqlparser::dialect::GenericDialect;
+    use sqlparser::parser::Parser as SqlParser;
+    let dialect = GenericDialect {};
+    let statements = SqlParser::parse_sql(&dialect, source).ok()?;
+    Some(
+        statements
+            .iter()
+            .map(|statement| normalize_whitespace(&statement.to_string()).to_ascii_lowercase())
+            .collect(),
+    )
+}
+
 fn analyze_sql_change(change: &Change, display_path: &str, risks: &mut Vec<Risk>) {
     if !display_path.to_ascii_lowercase().ends_with(".sql") {
         return;
     }
     let old_content = change.old_content.as_deref().unwrap_or("");
     let new_content = change.new_content.as_deref().unwrap_or("");
+    let old_statements = parse_sql_statements(old_content).unwrap_or_default();
+    let old_set: BTreeSet<String> = old_statements.into_iter().collect();
+    if let Some(new_statements) = parse_sql_statements(new_content) {
+        for statement in new_statements {
+            if old_set.contains(&statement) {
+                continue;
+            }
+            let dangerous = statement.starts_with("drop ")
+                || statement.starts_with("alter table")
+                || statement.starts_with("truncate")
+                || statement.starts_with("rename table");
+            if dangerous {
+                risks.push(Risk {
+                    kind: RiskKind::SqlSchemaChanged,
+                    severity: RiskSeverity::Medium,
+                    evidence: RiskEvidence::Heuristic,
+                    path: display_path.to_string(),
+                    symbol: clip_snippet(&statement),
+                    symbol_kind: "sql".to_string(),
+                    message: format!(
+                        "New destructive SQL statement in `{}`: {}",
+                        display_path,
+                        clip_snippet(&statement)
+                    ),
+                    before: None,
+                    after: Some(statement),
+                    references: Vec::new(),
+                });
+            }
+        }
+        return;
+    }
+    // Fallback for SQL dialects the parser does not accept.
     let old_lines: BTreeSet<String> = old_content
         .lines()
         .map(|line| normalize_whitespace(line).to_ascii_lowercase())
@@ -1092,6 +1587,7 @@ fn analyze_sql_change(change: &Change, display_path: &str, risks: &mut Vec<Risk>
             risks.push(Risk {
                 kind: RiskKind::SqlSchemaChanged,
                 severity: RiskSeverity::Medium,
+                evidence: RiskEvidence::Heuristic,
                 path: display_path.to_string(),
                 symbol: clip_snippet(line.trim()),
                 symbol_kind: "sql".to_string(),
@@ -1106,63 +1602,6 @@ fn analyze_sql_change(change: &Change, display_path: &str, risks: &mut Vec<Risk>
             });
         }
     }
-}
-
-fn find_references(
-    files: &[(String, String)],
-    symbol: &str,
-    skip_path: Option<&str>,
-    max: usize,
-) -> Vec<Reference> {
-    if max == 0 {
-        return Vec::new();
-    }
-    let token = base_token(symbol);
-    if token.is_empty() {
-        return Vec::new();
-    }
-    let mut references = Vec::new();
-    for (path, content) in files {
-        if skip_path.is_some_and(|skip| skip == path) {
-            continue;
-        }
-        for (index, line) in content.lines().enumerate() {
-            if contains_identifier(line, &token) {
-                let snippet = clip_snippet(line.trim());
-                references.push(Reference {
-                    path: path.clone(),
-                    line: index + 1,
-                    snippet,
-                });
-                if references.len() >= max {
-                    return references;
-                }
-            }
-        }
-    }
-    references
-}
-
-fn contains_identifier(line: &str, token: &str) -> bool {
-    let bytes = line.as_bytes();
-    let token_bytes = token.as_bytes();
-    if token_bytes.is_empty() || token_bytes.len() > bytes.len() {
-        return false;
-    }
-    let is_ident = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
-    let mut start = 0usize;
-    while start + token_bytes.len() <= bytes.len() {
-        if &bytes[start..start + token_bytes.len()] == token_bytes {
-            let before_ok = start == 0 || !is_ident(bytes[start - 1]);
-            let after_pos = start + token_bytes.len();
-            let after_ok = after_pos == bytes.len() || !is_ident(bytes[after_pos]);
-            if before_ok && after_ok {
-                return true;
-            }
-        }
-        start += 1;
-    }
-    false
 }
 
 fn clip_snippet(line: &str) -> String {
