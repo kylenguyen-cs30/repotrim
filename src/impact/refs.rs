@@ -124,6 +124,18 @@ fn collect_alias(node: Node, source: &str, refs: &mut FileRefs) {
                 }
             }
         }
+        "export_specifier" => {
+            if let (Some(name), Some(alias)) = (
+                node.child_by_field_name("name"),
+                node.child_by_field_name("alias"),
+            ) {
+                let original = text(name, source).trim();
+                let alias = text(alias, source).trim();
+                if !original.is_empty() && !alias.is_empty() {
+                    add_alias(refs, original, alias);
+                }
+            }
+        }
         "use_as_clause" => {
             if let (Some(path), Some(alias)) = (
                 node.child_by_field_name("path"),

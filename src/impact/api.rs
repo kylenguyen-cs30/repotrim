@@ -112,11 +112,6 @@ fn child_by_field_text(node: Node, source: &str, field: &str) -> Option<String> 
         .map(|child| text(child, source).trim().to_string())
 }
 
-fn has_direct_child_kind(node: Node, kind: &str) -> bool {
-    let mut cursor = node.walk();
-    node.children(&mut cursor).any(|child| child.kind() == kind)
-}
-
 fn modifiers_text(node: Node, source: &str) -> String {
     let mut cursor = node.walk();
     node.named_children(&mut cursor)
@@ -222,6 +217,85 @@ fn extract_typescript(path: &Path, source: &str, items: &mut Vec<ApiItem>) {
         {
             collect_ts_declaration(path, source, *child, items, None);
         }
+    }
+    collect_commonjs_exports(source, items);
+}
+
+fn collect_commonjs_exports(source: &str, items: &mut Vec<ApiItem>) {
+    for (index, raw_line) in source.lines().enumerate() {
+        let line = raw_line.trim();
+        let (name, rhs) = if let Some(rest) = line.strip_prefix("exports.") {
+            let Some((name, rhs)) = rest.split_once('=') else {
+                continue;
+            };
+            (name.trim().to_string(), rhs.trim())
+        } else if let Some(rest) = line.strip_prefix("module.exports.") {
+            let Some((name, rhs)) = rest.split_once('=') else {
+                continue;
+            };
+            (name.trim().to_string(), rhs.trim())
+        } else if let Some(rest) = line.strip_prefix("module.exports") {
+            let Some(rhs) = rest.trim_start().strip_prefix('=') else {
+                continue;
+            };
+            let rhs = rhs.trim();
+            if let Some(open) = rhs.find('{')
+                && let Some(close) = rhs[open + 1..].find('}')
+            {
+                let names: Vec<String> = rhs[open + 1..open + 1 + close]
+                    .split(',')
+                    .map(|item| {
+                        item.trim()
+                            .split(':')
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .to_string()
+                    })
+                    .filter(|item| {
+                        !item.is_empty()
+                            && item
+                                .chars()
+                                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '$')
+                    })
+                    .collect();
+                let signature = clip(normalize(line));
+                for name in names {
+                    if !items.iter().any(|item| item.name == name) {
+                        items.push(ApiItem {
+                            name,
+                            kind: ApiKind::Constant,
+                            signature: signature.clone(),
+                            line: index + 1,
+                        });
+                    }
+                }
+            }
+            continue;
+        } else {
+            continue;
+        };
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '$')
+            || items.iter().any(|item| item.name == name)
+        {
+            continue;
+        }
+        let kind = if rhs.contains("=>") || rhs.contains("function") {
+            ApiKind::Function
+        } else if rhs.contains("class ") {
+            ApiKind::Type
+        } else {
+            ApiKind::Constant
+        };
+        items.push(ApiItem {
+            name,
+            kind,
+            signature: clip(normalize(line)),
+            line: index + 1,
+        });
     }
 }
 
@@ -599,11 +673,19 @@ fn go_receiver_type(receiver: &str) -> String {
 // Rust
 
 fn rust_is_public(node: Node, source: &str) -> bool {
-    if has_direct_child_kind(node, "visibility_modifier") {
-        return true;
+    let mut cursor = node.walk();
+    if let Some(visibility) = node
+        .named_children(&mut cursor)
+        .find(|child| child.kind() == "visibility_modifier")
+    {
+        return text(visibility, source).trim() == "pub";
     }
     let prefix = source.get(node.start_byte()..).unwrap_or("").trim_start();
-    prefix.starts_with("pub ") || prefix.starts_with("pub(")
+    prefix.starts_with("pub ")
+        || (prefix.starts_with("pub(")
+            && !prefix.starts_with("pub(crate)")
+            && !prefix.starts_with("pub(super)")
+            && !prefix.starts_with("pub(self)"))
 }
 
 fn extract_rust(path: &Path, source: &str, items: &mut Vec<ApiItem>) {
@@ -703,25 +785,48 @@ fn collect_rust_items(path: &Path, source: &str, root: Node, items: &mut Vec<Api
                     .trim_start_matches("use ")
                     .trim_end_matches(';')
                     .trim();
-                let name = if let Some((_, alias)) = raw.rsplit_once(" as ") {
-                    alias.trim().to_string()
+                let mut names: Vec<(String, String)> = Vec::new();
+                if let (Some(open), Some(close)) = (raw.find('{'), raw.rfind('}')) {
+                    let prefix = raw[..open].trim_end_matches("::");
+                    for part in raw[open + 1..close].split(',') {
+                        let part = part.trim();
+                        if part.is_empty() {
+                            continue;
+                        }
+                        let name = if let Some((_, alias)) = part.rsplit_once(" as ") {
+                            alias.trim().to_string()
+                        } else {
+                            part.rsplit("::").next().unwrap_or(part).trim().to_string()
+                        };
+                        if !name.is_empty() && !names.iter().any(|(existing, _)| existing == &name)
+                        {
+                            let signature = format!("{prefix}::{part}");
+                            names.push((name, signature));
+                        }
+                    }
+                } else if let Some((_, alias)) = raw.rsplit_once(" as ") {
+                    names.push((alias.trim().to_string(), raw.to_string()));
                 } else {
-                    raw.rsplit("::")
+                    let name = raw
+                        .rsplit("::")
                         .next()
                         .unwrap_or(raw)
                         .trim_start_matches("::")
                         .trim_matches(|ch| ch == '{' || ch == '}' || ch == ' ')
-                        .to_string()
-                };
-                if !name.is_empty() {
-                    add_item(
-                        items,
-                        child,
-                        source,
-                        name,
-                        ApiKind::Reexport,
-                        clip(raw.to_string()),
-                    );
+                        .to_string();
+                    names.push((name, raw.to_string()));
+                }
+                for (name, signature) in names {
+                    if !name.is_empty() && name != "self" {
+                        add_item(
+                            items,
+                            child,
+                            source,
+                            name,
+                            ApiKind::Reexport,
+                            clip(signature),
+                        );
+                    }
                 }
             }
             "impl_item" => {
@@ -1281,6 +1386,21 @@ fn private() {}
         assert!(items.contains(&("Server::start".into(), ApiKind::Method)));
         assert!(!items.iter().any(|(name, _)| name == "hidden"));
         assert!(!items.iter().any(|(name, _)| name == "private"));
+    }
+
+    #[test]
+    fn rust_visibility_and_grouped_reexports() {
+        let source = r#"
+pub(crate) enum Internal { A }
+pub use repo::{Alpha, Beta as Gamma};
+pub use thing::Single;
+"#;
+        let items = extract_api(&PathBuf::from("src/lib.rs"), source);
+        let names: Vec<&str> = items.iter().map(|item| item.name.as_str()).collect();
+        assert!(!names.contains(&"Internal"));
+        assert!(names.contains(&"Alpha"));
+        assert!(names.contains(&"Gamma"));
+        assert!(names.contains(&"Single"));
     }
 
     #[test]

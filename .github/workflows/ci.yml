@@ -7,13 +7,28 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Install extra deep-check toolchains (Linux)
+        if: runner.os == 'Linux'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install tsc, pyright, mypy (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          npm install -g typescript pyright
+          python3 -m pip install --user mypy
       - name: Format
         run: cargo fmt --check
       - name: Clippy

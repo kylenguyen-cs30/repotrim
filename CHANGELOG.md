@@ -17,7 +17,11 @@ All notable changes to repotrim are documented here.
 - Opt-in deep semantic mode: `--deep --allow-toolchain` adapters for `tsc`, `pyright`, `go build`,
   `cargo check`, `javac`, `dotnet build`, and `clang` with offline flags, timeouts, and graceful
   fallback; `--confirmed-only` for CI fail-on.
-- Impact accuracy benchmark fixture (`tests/impact_benchmark.rs`) and hardening regression tests.
+- Impact accuracy benchmark fixture (`tests/impact_benchmark.rs`), real-commit benchmark script
+  (`scripts/real_world_benchmark.py`), deep adapter live tests for pyright/go/javac/dotnet/clang,
+  CommonJS export extraction, alias closure across re-export chains, and CI matrix (Linux/macOS/Windows).
+- `mypy` fallback for Python deep checks; `compile_commands.json`-driven C/C++ diagnostics;
+  Java build-context gating; sensitive env scrubbing for toolchain subprocesses.
 
 ## [0.2.0] - 2026-12-25
 

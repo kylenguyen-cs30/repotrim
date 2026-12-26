@@ -385,3 +385,68 @@ fn deep_tsc_confirms_real_type_error_when_installed() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn reference_alias_closure_follows_reexport_chains() {
+    let dir = temp_repo("alias-closure");
+    write(
+        &dir,
+        "src/helper.ts",
+        "export function greet(name: string): string { return name; }\n",
+    );
+    write(
+        &dir,
+        "src/mid.ts",
+        "export { greet as hello } from \"./helper\";\n",
+    );
+    write(
+        &dir,
+        "src/main.ts",
+        "import { hello as hi } from \"./mid\";\nconsole.log(hi(\"x\"));\n",
+    );
+    commit_all(&dir, "initial");
+    write(
+        &dir,
+        "src/helper.ts",
+        "export function greet(name: string, loud: boolean): string { return loud ? name : name; }\n",
+    );
+    let report = analyze_repository_impact(&dir, &ImpactOptions::default()).unwrap();
+    let risk = report
+        .risks
+        .iter()
+        .find(|risk| risk.symbol == "greet")
+        .unwrap();
+    assert!(
+        risk.references
+            .iter()
+            .any(|reference| reference.path == "src/main.ts"),
+        "transitive alias call should resolve: {:?}",
+        risk.references
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn commonjs_exports_are_extracted() {
+    let dir = temp_repo("commonjs");
+    write(
+        &dir,
+        "src/helper.js",
+        "exports.greet = function(name) {\n  return name;\n};\n",
+    );
+    commit_all(&dir, "initial");
+    write(
+        &dir,
+        "src/helper.js",
+        "exports.greet = function(name, loud) {\n  return loud ? name : name;\n};\n",
+    );
+    let report = analyze_repository_impact(&dir, &ImpactOptions::default()).unwrap();
+    assert!(
+        report
+            .risks
+            .iter()
+            .any(|risk| risk.symbol == "greet" && risk.kind == RiskKind::PublicSignatureChanged),
+        "risks: {report:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

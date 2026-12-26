@@ -141,15 +141,18 @@ Deep mode is disabled by default and requires both flags. It invokes local toolc
 available and marks their diagnostics as `evidence: "confirmed"`:
 
 - TypeScript/JS: `tsc --noEmit` (when `tsconfig.json`/`jsconfig.json` exists)
-- Python: `pyright --outputjson`
+- Python: `pyright --outputjson`, falling back to `mypy` when pyright is unavailable
 - Go: `go build ./...` (`GOPROXY=off`, `GOSUMDB=off`, `-mod=readonly`)
 - Rust: `cargo check --message-format=json` (`CARGO_NET_OFFLINE=true`)
-- Java: `javac -proc:none` on changed files
+- Java: `javac -proc:none` on changed files (skipped for Maven/Gradle projects without compiled classpath dirs)
 - C#: `dotnet build --no-restore` when a project exists
-- C/C++: `clang`/`clang++ -fsyntax-only` on changed files
+- C/C++: compile command from `compile_commands.json` with `-fsyntax-only` (skipped if no compile DB)
 
 Toolchain runs are reported in `deep_tool_runs` (JSON and Markdown). Missing toolchains are skipped
-with a warning; network/package installs are not attempted. Deep mode is **not a security sandbox**:
+with a warning; network/package installs are not attempted. Secret-looking environment variables
+(API keys/tokens/passwords) are scrubbed from spawned toolchain processes. C/C++ uses
+`compile_commands.json`, and Maven/Gradle Java projects skip bare `javac` when no compiled classpath
+directory exists to avoid false positive diagnostics. Deep mode is **not a security sandbox**:
 compilers may execute build scripts or proc-macros, so use it only on repositories you trust.
 
 ## MCP server

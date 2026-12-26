@@ -649,6 +649,23 @@ impl ReferenceIndex {
             symbol_kind,
             "environment variable" | "selector" | "sql" | "dependency"
         );
+        let mut alias_targets: BTreeSet<String> = BTreeSet::new();
+        alias_targets.insert(token.clone());
+        let mut queue = vec![token.clone()];
+        while let Some(current) = queue.pop() {
+            for (path, content) in &self.files {
+                let Some(refs) = self.file_refs(path, content) else {
+                    continue;
+                };
+                if let Some(aliases) = refs.aliases.get(&current) {
+                    for alias in aliases {
+                        if alias_targets.insert(alias.clone()) {
+                            queue.push(alias.clone());
+                        }
+                    }
+                }
+            }
+        }
         let mut references = Vec::new();
         let mut seen: BTreeSet<(String, usize)> = BTreeSet::new();
         for (path, content) in &self.files {
@@ -656,12 +673,9 @@ impl ReferenceIndex {
                 continue;
             }
             if use_ast && let Some(refs) = self.file_refs(path, content) {
-                let mut targets = vec![token.clone()];
-                if let Some(aliases) = refs.aliases.get(&token) {
-                    targets.extend(aliases.iter().cloned());
-                }
+                let targets = &alias_targets;
                 for occurrence in &refs.occurrences {
-                    if targets.iter().any(|target| target == &occurrence.token)
+                    if targets.contains(&occurrence.token)
                         && seen.insert((path.clone(), occurrence.line))
                     {
                         references.push(Reference {
