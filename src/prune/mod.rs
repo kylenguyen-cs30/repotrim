@@ -1,6 +1,15 @@
 //! Pruning of non-focal dependency files to signatures, types, and docstrings.
 
+mod braced;
+pub mod c;
+pub mod cpp;
+pub mod csharp;
+pub mod css;
+pub mod go;
+pub mod html;
+pub mod java;
 pub mod python;
+pub mod rust;
 pub mod typescript;
 
 use std::path::Path;
@@ -30,6 +39,14 @@ pub fn prune_source(path: &Path, source: &str) -> String {
             typescript::prune(source, tsx)
         }
         Some(Language::Python) => python::prune(source),
+        Some(Language::Go) => go::prune(source),
+        Some(Language::Rust) => rust::prune(source),
+        Some(Language::C) => c::prune(source),
+        Some(Language::Cpp) => cpp::prune(source),
+        Some(Language::Java) => java::prune(source),
+        Some(Language::CSharp) => csharp::prune(source),
+        Some(Language::Html) => html::prune(source),
+        Some(Language::Css) => css::prune(source),
         None => source.to_string(),
     }
 }

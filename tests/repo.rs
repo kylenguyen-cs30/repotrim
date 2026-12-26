@@ -175,6 +175,71 @@ fn mixed_repo_is_deterministic_and_prioritised() {
 }
 
 #[test]
+fn repo_mode_prunes_deep_go_and_rust_dependencies() {
+    let dir = temp_repo("deep-new-languages");
+    write(&dir, "README.md", "# Demo\n");
+    write(&dir, "go.mod", "module example.com/demo\n\ngo 1.22\n");
+    write(
+        &dir,
+        "cmd/app/main.go",
+        "package main\nimport \"example.com/demo/internal/store\"\nfunc main() {\n    println(store.Open())\n}\n",
+    );
+    write(
+        &dir,
+        "internal/store/db.go",
+        "package store\nfunc Open() int {\n    secret := 42\n    return secret\n}\n",
+    );
+    write(
+        &dir,
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        &dir,
+        "src/main.rs",
+        "mod util;\nfn main() {\n    println!(\"{}\", util::greet());\n}\n",
+    );
+    write(
+        &dir,
+        "src/util.rs",
+        "pub fn greet() -> &'static str {\n    let secret = \"hello\";\n    secret\n}\n",
+    );
+
+    let trimmed = trim_repository(&dir, &RepoTrimOptions::default()).unwrap();
+    let file = |path: &str| trimmed.files.iter().find(|f| f.path == path).unwrap();
+
+    assert!(file("cmd/app/main.go").focal);
+    assert!(file("cmd/app/main.go").content.contains("store.Open()"));
+    assert!(!file("internal/store/db.go").focal);
+    assert!(
+        file("internal/store/db.go")
+            .content
+            .contains("func Open() int { … }")
+    );
+    assert!(
+        !file("internal/store/db.go")
+            .content
+            .contains("secret := 42")
+    );
+
+    assert!(file("src/main.rs").focal);
+    assert!(file("src/main.rs").content.contains("util::greet()"));
+    assert!(!file("src/util.rs").focal);
+    assert!(
+        file("src/util.rs")
+            .content
+            .contains("pub fn greet() -> &'static str { … }")
+    );
+    assert!(
+        !file("src/util.rs")
+            .content
+            .contains("let secret = \"hello\"")
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn tiny_budget_truncates_first_source_with_marker() {
     let dir = temp_repo("truncate");
     write(&dir, "README.md", "# Demo\n");

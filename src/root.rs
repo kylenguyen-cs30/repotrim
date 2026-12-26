@@ -3,10 +3,10 @@ use std::path::{Path, PathBuf};
 
 /// Walk ancestors of `path` for a repository-root marker.
 ///
-/// A directory is a repo root when it contains `.git` (directory or file),
-/// `package.json`, `pyproject.toml`, or `setup.py`. The nearest ancestor wins,
-/// so a nested package (for example `Parfummelier/frontend` with its own
-/// `package.json`) is its own root inside a larger git repository.
+/// A directory is a repo root when it contains `.git` (directory or file) or a
+/// common project manifest (`package.json`, `pyproject.toml`, `Cargo.toml`,
+/// `go.mod`, `pom.xml`, `CMakeLists.txt`, and similar). The nearest ancestor
+/// wins, so a nested package is its own root inside a larger git repository.
 pub fn find_repo_root(path: &Path) -> Option<PathBuf> {
     let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let start = if canonical.is_dir() {
@@ -24,9 +24,36 @@ pub fn find_repo_root(path: &Path) -> Option<PathBuf> {
 }
 
 fn has_root_marker(dir: &Path) -> bool {
-    [".git", "package.json", "pyproject.toml", "setup.py"]
-        .iter()
-        .any(|marker| dir.join(marker).exists())
+    const MARKERS: &[&str] = &[
+        ".git",
+        "package.json",
+        "pyproject.toml",
+        "setup.py",
+        "requirements.txt",
+        "Cargo.toml",
+        "go.mod",
+        "go.work",
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "build.sbt",
+        "CMakeLists.txt",
+        "Makefile",
+    ];
+    if MARKERS.iter().any(|marker| dir.join(marker).exists()) {
+        return true;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.filter_map(Result::ok).any(|entry| {
+        let path = entry.path();
+        path.is_file()
+            && matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("csproj" | "sln" | "fsproj" | "vbproj")
+            )
+    })
 }
 
 /// One `compilerOptions.paths` entry, e.g. `"@/*" -> ["./*"]`.

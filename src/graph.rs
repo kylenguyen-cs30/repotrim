@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crate::language::Language;
-use crate::resolve::{python, typescript};
+use crate::resolve::{c, csharp, css, go, html, java, python, rust, typescript};
 use crate::root::{TsConfig, find_repo_root};
 
 /// One reachable local source file in the dependency graph.
@@ -81,6 +81,14 @@ pub fn build_graph(roots: &[PathBuf]) -> Result<Graph> {
                 typescript::resolve_imports(&path, &repo_root, config)
             }
             Language::Python => python::resolve_imports(&path, &repo_root),
+            Language::Go => go::resolve_imports(&path, &repo_root),
+            Language::Rust => rust::resolve_imports(&path, &repo_root),
+            Language::C => c::resolve_imports(&path, &repo_root, false),
+            Language::Cpp => c::resolve_imports(&path, &repo_root, true),
+            Language::Java => java::resolve_imports(&path, &repo_root),
+            Language::CSharp => csharp::resolve_imports(&path, &repo_root),
+            Language::Html => html::resolve_imports(&path, &repo_root),
+            Language::Css => css::resolve_imports(&path, &repo_root),
         };
 
         files[idx].dependencies = dependencies.clone();

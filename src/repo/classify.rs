@@ -244,24 +244,16 @@ pub(crate) fn is_entrypoint(rel_path: &str) -> bool {
     // Avoid treating style/asset files like app.css as code entry points.
     if matches!(
         ext,
-        "css"
-            | "scss"
-            | "sass"
-            | "less"
-            | "html"
-            | "htm"
-            | "md"
-            | "mdx"
-            | "txt"
-            | "json"
-            | "yaml"
-            | "yml"
+        "css" | "scss" | "sass" | "less" | "md" | "mdx" | "txt" | "json" | "yaml" | "yml"
     ) {
         return false;
     }
+    if matches!(ext, "html" | "htm") {
+        return stem == "index";
+    }
     matches!(
         stem,
-        "main" | "index" | "app" | "server" | "manage" | "wsgi" | "asgi" | "cli"
+        "main" | "index" | "app" | "server" | "manage" | "wsgi" | "asgi" | "cli" | "program"
     ) || name == "lib.rs"
 }
 
@@ -343,11 +335,17 @@ mod tests {
             "cmd/api/main.go",
             "manage.py",
             "src/lib.rs",
+            "src/main.rs",
+            "src/main.cpp",
+            "src/Main.java",
+            "src/Program.cs",
+            "public/index.html",
         ] {
             assert!(is_entrypoint(path), "expected entrypoint: {path}");
         }
         assert!(!is_entrypoint("src/helper.ts"));
         assert!(!is_entrypoint("app.css"));
+        assert!(!is_entrypoint("about.html"));
         assert!(!is_entrypoint("package.json"));
 
         for path in [
