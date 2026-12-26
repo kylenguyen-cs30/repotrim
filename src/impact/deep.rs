@@ -1051,6 +1051,9 @@ pub(crate) fn run_deep_checks(
         }
     }
 
+    let api_diff_risks = run_api_diff_checks(root, options, runs, warnings);
+    risks.extend(api_diff_risks);
+
     // Deduplicate identical diagnostics deterministically.
     let mut seen = BTreeSet::new();
     risks
@@ -1063,6 +1066,402 @@ pub(crate) fn run_deep_checks(
         ))
     });
     risks
+}
+
+fn unique_temp_dir(prefix: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()))
+}
+
+fn find_declaration_file(dir: &Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = find_declaration_file(&path) {
+                return Some(found);
+            }
+        } else if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(".d.ts"))
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn emit_ts_declarations(
+    root: &Path,
+    relative: &str,
+    out_dir: &Path,
+    timeout_secs: u64,
+) -> Option<String> {
+    let _ = std::fs::remove_dir_all(out_dir);
+    std::fs::create_dir_all(out_dir).ok()?;
+    let tsc = if root.join("node_modules/.bin/tsc").is_file() {
+        root.join("node_modules/.bin/tsc")
+            .to_string_lossy()
+            .to_string()
+    } else {
+        "tsc".to_string()
+    };
+    let source = Path::new(relative);
+    let parent = source.parent().unwrap_or(Path::new("."));
+    let _ = source.file_name()?;
+    let args = vec![
+        "--declaration".to_string(),
+        "--emitDeclarationOnly".to_string(),
+        "--noEmit".to_string(),
+        "false".to_string(),
+        "--skipLibCheck".to_string(),
+        "--pretty".to_string(),
+        "false".to_string(),
+        "--outDir".to_string(),
+        out_dir.to_string_lossy().to_string(),
+        "--rootDir".to_string(),
+        parent.to_string_lossy().to_string(),
+        relative.to_string(),
+    ];
+    let _ = run_tool(&tsc, &args, root, timeout_secs, &[]).ok()?;
+    let emitted = find_declaration_file(out_dir)?;
+    std::fs::read_to_string(emitted).ok()
+}
+
+fn clip_text(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        return value.to_string();
+    }
+    let cut: String = value.chars().take(max_chars).collect();
+    format!("{cut} …")
+}
+
+fn ts_declaration_risks(relative: &str, before: &str, after: &str) -> Vec<Risk> {
+    use super::api::{ApiItem, extract_api};
+    let mut risks = Vec::new();
+    let old_items: Vec<ApiItem> = extract_api(Path::new("declaration.d.ts"), before);
+    let new_items: Vec<ApiItem> = extract_api(Path::new("declaration.d.ts"), after);
+    for old in &old_items {
+        match new_items.iter().find(|item| item.name == old.name) {
+            None => risks.push(Risk {
+                kind: RiskKind::PublicSymbolRemoved,
+                severity: RiskSeverity::High,
+                evidence: RiskEvidence::Confirmed,
+                path: relative.to_string(),
+                symbol: old.name.clone(),
+                symbol_kind: old.kind.as_str().to_string(),
+                message: format!(
+                    "TypeScript declaration diff confirms public {} `{}` was removed from `{}`.",
+                    old.kind.as_str(),
+                    old.name,
+                    relative
+                ),
+                before: Some(old.signature.clone()),
+                after: None,
+                references: Vec::new(),
+            }),
+            Some(new) if new.signature != old.signature || new.kind != old.kind => {
+                risks.push(Risk {
+                    kind: RiskKind::PublicSignatureChanged,
+                    severity: RiskSeverity::High,
+                    evidence: RiskEvidence::Confirmed,
+                    path: relative.to_string(),
+                    symbol: old.name.clone(),
+                    symbol_kind: old.kind.as_str().to_string(),
+                    message: format!(
+                        "TypeScript declaration diff confirms public {} `{}` changed in `{}`.",
+                        old.kind.as_str(),
+                        old.name,
+                        relative
+                    ),
+                    before: Some(old.signature.clone()),
+                    after: Some(new.signature.clone()),
+                    references: Vec::new(),
+                });
+            }
+            _ => {}
+        }
+    }
+    if risks.is_empty() && before.trim() != after.trim() {
+        risks.push(Risk {
+            kind: RiskKind::PublicSignatureChanged,
+            severity: RiskSeverity::High,
+            evidence: RiskEvidence::Confirmed,
+            path: relative.to_string(),
+            symbol: "<module-api>".to_string(),
+            symbol_kind: "declaration".to_string(),
+            message: format!("TypeScript declaration output changed for `{}`.", relative),
+            before: Some(clip_text(before.trim(), 1200)),
+            after: Some(clip_text(after.trim(), 1200)),
+            references: Vec::new(),
+        });
+    }
+    risks
+}
+
+fn run_api_diff_checks(
+    root: &Path,
+    options: &ImpactOptions,
+    runs: &mut Vec<ToolRun>,
+    warnings: &mut Vec<String>,
+) -> Vec<Risk> {
+    let mut risks = Vec::new();
+    let base_rev = options.base_rev.trim();
+    let base_rev = if base_rev.is_empty() {
+        "HEAD"
+    } else {
+        base_rev
+    };
+
+    // Need current changed file list from git diff against base.
+    let Ok(output) = run_tool(
+        "git",
+        &[
+            "diff".to_string(),
+            "--name-only".to_string(),
+            "-z".to_string(),
+            base_rev.to_string(),
+            "--".to_string(),
+        ],
+        root,
+        options.tool_timeout_secs,
+        &[],
+    ) else {
+        return risks;
+    };
+    let changed: Vec<String> = output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| String::from_utf8_lossy(part).to_string())
+        .collect();
+    let ts_changed: Vec<String> = changed
+        .iter()
+        .filter(|path| path.ends_with(".ts") || path.ends_with(".tsx"))
+        .cloned()
+        .collect();
+    let has_tsconfig = root.join("tsconfig.json").is_file() || root.join("jsconfig.json").is_file();
+    if ts_changed.is_empty() || !has_tsconfig {
+        // fall through to Rust check if applicable
+    } else if !tool_available("tsc", root) {
+        push_run(
+            runs,
+            "tsc declarations",
+            "skipped",
+            Some("tsc not found".to_string()),
+        );
+    } else {
+        let worktree = unique_temp_dir("repotrim-api-base");
+        let added = run_tool(
+            "git",
+            &[
+                "worktree".to_string(),
+                "add".to_string(),
+                "--detach".to_string(),
+                worktree.to_string_lossy().to_string(),
+                base_rev.to_string(),
+            ],
+            root,
+            options.tool_timeout_secs,
+            &[],
+        );
+        if added.is_err() || !worktree.is_dir() {
+            push_run(
+                runs,
+                "tsc declarations",
+                "skipped",
+                Some("could not create base worktree".to_string()),
+            );
+            warnings.push(
+                "deep: could not create base worktree for TypeScript declaration diff".to_string(),
+            );
+        } else {
+            let mut confirmed = 0usize;
+            for relative in &ts_changed {
+                let base_file = worktree.join(relative);
+                if !base_file.is_file() {
+                    continue;
+                }
+                let out_base = unique_temp_dir("repotrim-dts-base");
+                let out_cur = unique_temp_dir("repotrim-dts-cur");
+                let base_dts =
+                    emit_ts_declarations(&worktree, relative, &out_base, options.tool_timeout_secs);
+                let cur_dts =
+                    emit_ts_declarations(root, relative, &out_cur, options.tool_timeout_secs);
+                if let (Some(before), Some(after)) = (base_dts, cur_dts)
+                    && before.trim() != after.trim()
+                {
+                    let found = ts_declaration_risks(relative, &before, &after);
+                    confirmed += found.len();
+                    risks.extend(found);
+                }
+                let _ = std::fs::remove_dir_all(&out_base);
+                let _ = std::fs::remove_dir_all(&out_cur);
+            }
+            let _ = run_tool(
+                "git",
+                &[
+                    "worktree".to_string(),
+                    "remove".to_string(),
+                    "--force".to_string(),
+                    worktree.to_string_lossy().to_string(),
+                ],
+                root,
+                options.tool_timeout_secs,
+                &[],
+            );
+            let _ = std::fs::remove_dir_all(&worktree);
+            push_run(
+                runs,
+                "tsc declarations",
+                "ran",
+                Some(format!("{confirmed} confirmed API change(s)")),
+            );
+        }
+    }
+
+    // Optional Rust API diff via `cargo public-api` when installed.
+    if changed.iter().any(|path| path.ends_with(".rs")) && root.join("Cargo.toml").is_file() {
+        let available = run_tool(
+            "cargo",
+            &["public-api".to_string(), "--version".to_string()],
+            root,
+            10,
+            &[("CARGO_NET_OFFLINE", "true")],
+        )
+        .is_ok();
+        if !available {
+            push_run(
+                runs,
+                "cargo public-api",
+                "skipped",
+                Some("cargo-public-api not installed".to_string()),
+            );
+        } else {
+            let worktree = unique_temp_dir("repotrim-public-api-base");
+            let added = run_tool(
+                "git",
+                &[
+                    "worktree".to_string(),
+                    "add".to_string(),
+                    "--detach".to_string(),
+                    worktree.to_string_lossy().to_string(),
+                    base_rev.to_string(),
+                ],
+                root,
+                options.tool_timeout_secs,
+                &[],
+            );
+            if added.is_err() || !worktree.is_dir() {
+                push_run(
+                    runs,
+                    "cargo public-api",
+                    "skipped",
+                    Some("could not create base worktree".to_string()),
+                );
+            } else {
+                let api_args = vec!["public-api".to_string(), "--simplified".to_string()];
+                let envs = [("CARGO_NET_OFFLINE", "true")];
+                let base_out = run_tool(
+                    "cargo",
+                    &api_args,
+                    &worktree,
+                    options.tool_timeout_secs.max(180),
+                    &envs,
+                );
+                let cur_out = run_tool(
+                    "cargo",
+                    &api_args,
+                    root,
+                    options.tool_timeout_secs.max(180),
+                    &envs,
+                );
+                if let (Ok(base_out), Ok(cur_out)) = (base_out, cur_out) {
+                    let base_text = String::from_utf8_lossy(&base_out.stdout);
+                    let cur_text = String::from_utf8_lossy(&cur_out.stdout);
+                    if base_text.trim().is_empty() || cur_text.trim().is_empty() {
+                        push_run(
+                            runs,
+                            "cargo public-api",
+                            "skipped",
+                            Some("no API output (tool may need setup)".to_string()),
+                        );
+                    } else {
+                        let cur_lines: BTreeSet<&str> = cur_text.lines().map(str::trim).collect();
+                        let mut found = 0usize;
+                        for line in base_text
+                            .lines()
+                            .map(str::trim)
+                            .filter(|line| !line.is_empty())
+                        {
+                            if !cur_lines.contains(line) {
+                                found += 1;
+                                risks.push(Risk {
+                                    kind: RiskKind::PublicSignatureChanged,
+                                    severity: RiskSeverity::High,
+                                    evidence: RiskEvidence::Confirmed,
+                                    path: "<rust-public-api>".to_string(),
+                                    symbol: clip_text(line, 120),
+                                    symbol_kind: "rust public API".to_string(),
+                                    message: format!(
+                                        "cargo public-api reports public API line missing or changed: {}",
+                                        clip_text(line, 240)
+                                    ),
+                                    before: Some(line.to_string()),
+                                    after: None,
+                                    references: Vec::new(),
+                                });
+                            }
+                        }
+                        push_run(
+                            runs,
+                            "cargo public-api",
+                            "ran",
+                            Some(format!("{found} confirmed API change(s)")),
+                        );
+                    }
+                } else {
+                    push_run(
+                        runs,
+                        "cargo public-api",
+                        "error",
+                        Some("cargo public-api invocation failed".to_string()),
+                    );
+                    warnings
+                        .push("deep: cargo public-api failed; skipped Rust API diff".to_string());
+                }
+                let _ = run_tool(
+                    "git",
+                    &[
+                        "worktree".to_string(),
+                        "remove".to_string(),
+                        "--force".to_string(),
+                        worktree.to_string_lossy().to_string(),
+                    ],
+                    root,
+                    options.tool_timeout_secs,
+                    &[],
+                );
+                let _ = std::fs::remove_dir_all(&worktree);
+            }
+        }
+    }
+    risks
+}
+
+fn tool_available(tool: &str, cwd: &Path) -> bool {
+    Command::new(tool)
+        .arg("--version")
+        .current_dir(cwd)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
 }
 
 #[cfg(test)]

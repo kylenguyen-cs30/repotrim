@@ -2,6 +2,14 @@
 
 All notable changes to repotrim are documented here.
 
+## [Unreleased]
+
+### Added
+
+- TypeScript declaration-diff adapter in deep mode: emits `.d.ts` for base worktree and working tree, compares public declarations, and reports confirmed API removals/signature changes.
+- Optional Rust `cargo public-api` deep adapter when `cargo-public-api` is installed.
+- Additional deep adapter live coverage for TS declaration diff.
+
 ## [0.3.0] - 2026-12-25
 
 ### Added

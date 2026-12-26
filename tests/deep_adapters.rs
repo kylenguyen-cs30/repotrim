@@ -332,3 +332,49 @@ fn mypy_parser_extracts_error_lines() {
     assert!(report.deep_tool_runs.is_empty());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn deep_ts_declaration_diff_confirms_public_api_change() {
+    if !tool_available("tsc", "--version") {
+        eprintln!("skipping tsc declaration diff test: tsc not installed");
+        return;
+    }
+    let dir = temp_repo("ts-decl-diff");
+    write(
+        &dir,
+        "tsconfig.json",
+        "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"ES2020\",\"module\":\"commonjs\"}}\n",
+    );
+    write(
+        &dir,
+        "src/helper.ts",
+        "export function greet(name: string): string {\n  return \"Hi \" + name;\n}\n",
+    );
+    commit_all(&dir);
+    write(
+        &dir,
+        "src/helper.ts",
+        "export function greet(name: string, loud: boolean): string {\n  return loud ? name : name;\n}\n",
+    );
+    let report = analyze_repository_impact(&dir, &deep_options()).unwrap();
+    let confirmed = report.risks.iter().any(|risk| {
+        risk.kind == RiskKind::PublicSignatureChanged
+            && risk.evidence == RiskEvidence::Confirmed
+            && risk.symbol == "greet"
+            && risk.path == "src/helper.ts"
+    });
+    assert!(
+        confirmed,
+        "expected confirmed declaration diff risk: {:?} {:?}",
+        report.risks, report.deep_tool_runs
+    );
+    assert!(
+        report
+            .deep_tool_runs
+            .iter()
+            .any(|run| run.tool == "tsc declarations" && run.status == "ran"),
+        "tool runs: {:?}",
+        report.deep_tool_runs
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

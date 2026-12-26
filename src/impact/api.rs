@@ -327,6 +327,11 @@ fn collect_ts_declaration(
     parent: Option<&str>,
 ) {
     match node.kind() {
+        "ambient_declaration" => {
+            for child in named_children(node) {
+                collect_ts_declaration(path, source, child, items, parent);
+            }
+        }
         "function_declaration" | "generator_function_declaration" | "function_signature" => {
             if let Some(name) = child_by_field_text(node, source, "name") {
                 let qualified = qualify(parent, &name);

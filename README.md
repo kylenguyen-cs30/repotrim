@@ -147,6 +147,8 @@ available and marks their diagnostics as `evidence: "confirmed"`:
 - Java: `javac -proc:none` on changed files (skipped for Maven/Gradle projects without compiled classpath dirs)
 - C#: `dotnet build --no-restore` when a project exists
 - C/C++: compile command from `compile_commands.json` with `-fsyntax-only` (skipped if no compile DB)
+- TypeScript API diff: emits `.d.ts` declarations for base worktree vs working tree (`tsc declarations`)
+- Rust API diff: `cargo public-api --simplified` diff when `cargo-public-api` is installed
 
 Toolchain runs are reported in `deep_tool_runs` (JSON and Markdown). Missing toolchains are skipped
 with a warning; network/package installs are not attempted. Secret-looking environment variables
