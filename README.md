@@ -5,6 +5,7 @@ Give your coding agents the files that matter—full focal files, pruned depende
 and a hard token budget—without dumping an entire repository into the prompt.</p>
 
 <p align="center">
+  <a href="https://github.com/kylenguyen-cs30/repotrim/actions/workflows/ci.yml"><img src="https://github.com/kylenguyen-cs30/repotrim/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <img src="https://img.shields.io/badge/license-MIT-555" alt="MIT license">
   <img src="https://img.shields.io/badge/rust-edition%202024-orange" alt="Rust edition 2024">
   <img src="https://img.shields.io/badge/homebrew-tap-E4703E" alt="Homebrew tap">
@@ -13,7 +14,7 @@ and a hard token budget—without dumping an entire repository into the prompt.<
 <p align="center"><b><a href="#quick-start">Install</a></b> · <a href="#usage">Usage</a> · <a href="#languages">Languages</a> · <a href="#library">Library</a> · <a href="#safety">Safety</a></p>
 
 <p align="center">
-  <img src="docs/assets/demo.gif" alt="repotrim trimming a demo repository into a Markdown bundle and JSON token ledger" width="792">
+  <img src="docs/assets/demo.gif" alt="repotrim impact checking an AI code change and listing MCP tools" width="860">
 </p>
 
 ---
