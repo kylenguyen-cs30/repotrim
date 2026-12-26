@@ -4,6 +4,7 @@
 //! construction, pruning, token counting, and output rendering.
 
 pub mod graph;
+pub mod impact;
 pub mod language;
 pub mod output;
 pub mod prune;
@@ -13,6 +14,10 @@ pub mod root;
 pub mod tokens;
 
 pub use graph::{FileNode, Graph, build_graph};
+pub use impact::{
+    ImpactError, ImpactOptions, ImpactReport, Reference, Risk, RiskKind, RiskSeverity,
+    analyze_repository_impact, render_ledger_with_impact,
+};
 pub use language::Language;
 pub use output::{OutputFile, display_path, fence_language, render_ledger, render_markdown};
 pub use prune::render_file;

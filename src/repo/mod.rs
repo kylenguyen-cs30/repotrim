@@ -9,7 +9,7 @@
 mod budget;
 mod classify;
 mod select;
-mod walk;
+pub(crate) mod walk;
 
 use std::path::{Path, PathBuf};
 

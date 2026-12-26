@@ -33,6 +33,8 @@ It works on a single focal file or an entire repository.
   docstrings; function bodies become `…`.
 - **Hard budget** — output never exceeds your token limit (25,000 by default).
 - **Whole-repo mode** — point it at any checkout; it walks, ranks, selects, and packs for you.
+- **Impact checks** — compare a working tree against git and flag removed or changed public APIs
+  with local call sites.
 - **Offline and deterministic** — local filesystem only, no network, byte-identical results.
 
 ## Quick start
@@ -65,6 +67,12 @@ repotrim src/main.rs src/lib.rs
 
 # JSON token ledger for focal files
 repotrim src/app.ts --json
+
+# Check AI/working-tree edits for potential breaking changes
+repotrim --repo . --impact
+
+# Compare against another branch/ref and include the impact report in JSON
+repotrim --repo . --impact --base main --json
 ```
 
 Repo mode walks the repository deterministically, prioritizes README/manifests/workflows
@@ -72,6 +80,38 @@ and Dockerfiles, auto-selects entry-point focal files (or uses explicit `focal_f
 the library), prunes reachable dependencies, and fills the remaining budget in priority
 order. Files that do not fit are skipped and recorded; if no source file fits at all,
 the highest-priority source is truncated with an explicit marker.
+
+## Impact checks
+
+When an AI agent edits code, `--impact` compares the working tree (staged, unstaged, and untracked
+files) against `HEAD` or `--base <REV>` and returns a report of potentially breaking changes:
+
+- Removed public functions, methods, types, properties, constants, and CSS selectors
+- Changed public signatures or symbol kinds
+- Local files and lines that still reference each affected symbol
+
+The report is appended to Markdown output or included under `"impact"` in `--json` output. It works
+offline using the local git checkout and the same supported languages as repo mode.
+
+```markdown
+## Potential breaking changes
+
+### High · `formatGreeting` in `src/helper.ts`
+
+Public function `formatGreeting` changed signature in `src/helper.ts`.
+
+**Before**
+
+export function formatGreeting(name: string): string
+
+**After**
+
+export function formatGreeting(name: string, loud: boolean): string
+
+**Potential references**
+
+- `src/main.ts:7` — `console.log(formatGreeting(config.name));`
+```
 
 The JSON ledger looks like:
 
@@ -128,14 +168,26 @@ print!("{}", trimmed.to_markdown());
 println!("{}", trimmed.to_ledger_json());
 ```
 
-See `src/repo/mod.rs` for `RepoTrimOptions`, `TrimmedRepo`, `SkipReason`, and `RepotrimError`.
+For diff-aware impact checks:
+
+```rust
+use repotrim::{ImpactOptions, analyze_repository_impact};
+
+let impact = analyze_repository_impact(Path::new("."), &ImpactOptions::default())?;
+println!("{}", impact.to_markdown());
+```
+
+See `src/repo/mod.rs` for `RepoTrimOptions`, `TrimmedRepo`, `SkipReason`, and `RepotrimError`,
+and `src/impact/mod.rs` for `ImpactOptions`, `ImpactReport`, `Risk`, and `RiskKind`.
 
 ## Safety
 
 - **Local only** — repotrim never makes network calls, clones repositories, or extracts archives.
   It only reads local filesystem paths you pass it.
-- **No hidden directories** — it does not read `.git` internals, vendored/build/dependency
+- **No hidden directories** — repo mode does not read `.git` internals, vendored/build/dependency
   directories, lockfiles, binaries, non-UTF-8 files, or more than the visited-file cap.
+- **Opt-in impact analysis** — `--impact` uses the local git CLI to compare working tree changes
+  against a base revision; the rest of repotrim never touches git metadata.
 - **Budget guarantee** — `total_tokens` never exceeds the configured budget.
 - **Deterministic** — same repository and options produce the same file order and content.
 

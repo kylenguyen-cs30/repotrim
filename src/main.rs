@@ -5,8 +5,9 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
 use repotrim::{
-    OutputFile, RepoTrimOptions, build_graph, count, display_path, fence_language, render_file,
-    render_ledger, render_markdown, trim_repository,
+    ImpactOptions, OutputFile, RepoTrimOptions, analyze_repository_impact, build_graph, count,
+    display_path, fence_language, render_file, render_ledger, render_ledger_with_impact,
+    render_markdown, trim_repository,
 };
 
 /// Trim repository context for LLMs and AI coding harnesses.
@@ -29,6 +30,14 @@ struct Cli {
         default_value_t = repotrim::DEFAULT_TOKEN_BUDGET
     )]
     budget: usize,
+
+    /// Report potential breaking changes in the working tree
+    #[arg(long, requires = "repo")]
+    impact: bool,
+
+    /// Git revision to compare the working tree against for --impact
+    #[arg(long, value_name = "REV", requires = "impact", default_value = "HEAD")]
+    base: String,
 
     /// Print the JSON token ledger instead of the Markdown bundle
     #[arg(long)]
@@ -57,16 +66,42 @@ fn run(cli: Cli) -> Result<()> {
                 ..Default::default()
             },
         )?;
+        let impact_report = if cli.impact {
+            Some(analyze_repository_impact(
+                &repo,
+                &ImpactOptions {
+                    base_rev: cli.base.clone(),
+                    ..Default::default()
+                },
+            )?)
+        } else {
+            None
+        };
         for warning in &trimmed.warnings {
             eprintln!("warning: {warning}");
+        }
+        if let Some(report) = &impact_report {
+            for warning in &report.warnings {
+                eprintln!("warning: {warning}");
+            }
         }
         for skipped in &trimmed.skipped {
             eprintln!("skipped: {} ({:?})", skipped.path, skipped.reason);
         }
         if cli.json {
-            println!("{}", trimmed.to_ledger_json());
+            if let Some(report) = &impact_report {
+                println!("{}", render_ledger_with_impact(&trimmed.files, report));
+            } else {
+                println!("{}", trimmed.to_ledger_json());
+            }
         } else {
             print!("{}", trimmed.to_markdown());
+            if let Some(report) = &impact_report {
+                if !trimmed.files.is_empty() {
+                    println!();
+                }
+                print!("{}", report.to_markdown());
+            }
         }
         return Ok(());
     }
