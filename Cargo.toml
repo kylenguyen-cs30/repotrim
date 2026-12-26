@@ -2,6 +2,9 @@
 name = "repotrim"
 version = "0.1.0"
 edition = "2024"
+description = "Trim repository context for LLMs and AI coding harnesses"
+license = "MIT"
+repository = "https://github.com/kylenguyen-cs30/repotrim"
 
 [dependencies]
 anyhow = "1.0.105"
