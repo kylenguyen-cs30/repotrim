@@ -7,7 +7,7 @@
 
 mod api;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -52,6 +52,10 @@ pub enum RiskKind {
     PublicSignatureChanged,
     PublicSymbolKindChanged,
     CssSelectorRemoved,
+    EnvVarRemoved,
+    DependencyRemoved,
+    DependencyVersionChanged,
+    SqlSchemaChanged,
 }
 
 impl RiskKind {
@@ -61,6 +65,10 @@ impl RiskKind {
             Self::PublicSignatureChanged => "public_signature_changed",
             Self::PublicSymbolKindChanged => "public_symbol_kind_changed",
             Self::CssSelectorRemoved => "css_selector_removed",
+            Self::EnvVarRemoved => "env_var_removed",
+            Self::DependencyRemoved => "dependency_removed",
+            Self::DependencyVersionChanged => "dependency_version_changed",
+            Self::SqlSchemaChanged => "sql_schema_changed",
         }
     }
 }
@@ -89,31 +97,68 @@ pub struct Risk {
     pub references: Vec<Reference>,
 }
 
+/// Severity breakdown and affected-test summary for quick scanning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ImpactSummary {
+    pub total: usize,
+    pub high: usize,
+    pub medium: usize,
+    pub low: usize,
+    pub affected_files: usize,
+    pub affected_tests: usize,
+}
+
 /// Result of an impact analysis pass.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ImpactReport {
     pub risks: Vec<Risk>,
+    pub summary: ImpactSummary,
+    pub affected_tests: Vec<String>,
     pub checked_files: usize,
     pub changed_files: usize,
     pub warnings: Vec<String>,
 }
 
 impl ImpactReport {
+    /// Highest severity present in the report, if any.
+    pub fn highest_severity(&self) -> Option<&RiskSeverity> {
+        if self.summary.high > 0 {
+            Some(&RiskSeverity::High)
+        } else if self.summary.medium > 0 {
+            Some(&RiskSeverity::Medium)
+        } else if self.summary.low > 0 {
+            Some(&RiskSeverity::Low)
+        } else {
+            None
+        }
+    }
+
     /// Render the impact report as a Markdown section suitable for appending to
     /// a repotrim bundle.
     pub fn to_markdown(&self) -> String {
         let mut output = String::from("## Potential breaking changes\n\n");
         if self.risks.is_empty() {
             output.push_str("No potential breaking changes detected.\n");
+            if !self.affected_tests.is_empty() {
+                output.push_str("\n**Affected tests**\n\n");
+                for test in &self.affected_tests {
+                    output.push_str(&format!("- `{test}`\n"));
+                }
+            }
             return output;
         }
         let plural = if self.risks.len() == 1 { "" } else { "s" };
         output.push_str(&format!(
-            "Found {} potential breaking change{} in {} changed file{}.\n",
+            "Found {} potential breaking change{} ({} high, {} medium, {} low) in {} changed file{} — {} affected file{}.\n",
             self.risks.len(),
             plural,
+            self.summary.high,
+            self.summary.medium,
+            self.summary.low,
             self.checked_files,
-            if self.checked_files == 1 { "" } else { "s" }
+            if self.checked_files == 1 { "" } else { "s" },
+            self.summary.affected_files,
+            if self.summary.affected_files == 1 { "" } else { "s" },
         ));
         for risk in &self.risks {
             output.push_str(&format!(
@@ -139,6 +184,12 @@ impl ImpactReport {
                         reference.path, reference.line, reference.snippet
                     ));
                 }
+            }
+        }
+        if !self.affected_tests.is_empty() {
+            output.push_str("\n**Affected tests**\n\n");
+            for test in &self.affected_tests {
+                output.push_str(&format!("- `{test}`\n"));
             }
         }
         output
@@ -248,8 +299,39 @@ pub fn analyze_repository_impact(
             ))
     });
 
+    let affected_tests = compute_affected_tests(&risks, &changes, &reference_files);
+    let high = risks
+        .iter()
+        .filter(|risk| risk.severity == RiskSeverity::High)
+        .count();
+    let medium = risks
+        .iter()
+        .filter(|risk| risk.severity == RiskSeverity::Medium)
+        .count();
+    let low = risks
+        .iter()
+        .filter(|risk| risk.severity == RiskSeverity::Low)
+        .count();
+    let mut affected_files = std::collections::BTreeSet::new();
+    for risk in &risks {
+        affected_files.insert(risk.path.clone());
+        for reference in &risk.references {
+            affected_files.insert(reference.path.clone());
+        }
+    }
+    let summary = ImpactSummary {
+        total: risks.len(),
+        high,
+        medium,
+        low,
+        affected_files: affected_files.len(),
+        affected_tests: affected_tests.len(),
+    };
+
     Ok(ImpactReport {
         risks,
+        summary,
+        affected_tests,
         checked_files: changes.len(),
         changed_files: changes.len(),
         warnings,
@@ -447,6 +529,15 @@ fn analyze_change(
     options: &ImpactOptions,
     risks: &mut Vec<Risk>,
 ) {
+    let display_path = change
+        .new_path
+        .as_deref()
+        .or(change.old_path.as_deref())
+        .unwrap_or("");
+    analyze_manifest_change(change, display_path, risks);
+    analyze_env_var_change(change, display_path, reference_files, options, risks);
+    analyze_sql_change(change, display_path, risks);
+
     let language_path = change
         .new_path
         .as_deref()
@@ -474,11 +565,6 @@ fn analyze_change(
         .iter()
         .map(|item| (item.name.as_str(), item))
         .collect();
-    let display_path = change
-        .new_path
-        .as_deref()
-        .or(change.old_path.as_deref())
-        .unwrap_or("");
 
     for (name, old) in &old_by_name {
         let Some(new) = new_by_name.get(name) else {
@@ -576,6 +662,452 @@ fn analyze_change(
     }
 }
 
+fn compute_affected_tests(
+    risks: &[Risk],
+    changes: &[Change],
+    files: &[(String, String)],
+) -> Vec<String> {
+    if risks.is_empty() {
+        return Vec::new();
+    }
+    let tokens: BTreeSet<String> = risks
+        .iter()
+        .map(|risk| base_token(&risk.symbol))
+        .filter(|token| !token.is_empty())
+        .collect();
+    let generic_stems = ["main", "lib", "index", "mod", "app", "server"];
+    let changed_stems: BTreeSet<String> = changes
+        .iter()
+        .filter_map(|change| change.new_path.as_deref().or(change.old_path.as_deref()))
+        .filter_map(|path| Path::new(path).file_stem().and_then(|s| s.to_str()))
+        .map(|stem| stem.to_ascii_lowercase())
+        .filter(|stem| stem.len() >= 3 && !generic_stems.contains(&stem.as_str()))
+        .collect();
+    let mut tests = BTreeSet::new();
+    for (path, content) in files {
+        if !is_test_path(path) {
+            continue;
+        }
+        let lower_path = path.to_ascii_lowercase();
+        let base_matches = changed_stems
+            .iter()
+            .any(|stem| lower_path.contains(stem.as_str()));
+        let symbol_matches = tokens
+            .iter()
+            .any(|token| contains_identifier(content, token));
+        if base_matches || symbol_matches {
+            tests.insert(path.clone());
+        }
+    }
+    tests.into_iter().collect()
+}
+
+fn is_test_path(path: &str) -> bool {
+    let normalized = path.replace('\\', "/").to_ascii_lowercase();
+    let components: Vec<&str> = normalized.split('/').collect();
+    let name = components.last().copied().unwrap_or("");
+    let test_dirs = [
+        "test",
+        "tests",
+        "__tests__",
+        "fixtures",
+        "snapshots",
+        "__snapshots__",
+    ];
+    if components
+        .iter()
+        .take(components.len().saturating_sub(1))
+        .any(|component| test_dirs.contains(component))
+    {
+        return true;
+    }
+    name.contains(".test.")
+        || name.contains(".spec.")
+        || name.ends_with("_test.go")
+        || name.ends_with("_test.rs")
+        || name.ends_with("_test.py")
+        || name.starts_with("test_")
+        || name.ends_with("test.java")
+        || name.ends_with("tests.cs")
+        || name.ends_with("test.cs")
+}
+
+fn base_token(symbol: &str) -> String {
+    symbol
+        .trim_start_matches(['.', '#'])
+        .rsplit(['.', ':'])
+        .next()
+        .unwrap_or(symbol)
+        .trim_start_matches(['.', '#'])
+        .to_string()
+}
+
+fn analyze_manifest_change(change: &Change, display_path: &str, risks: &mut Vec<Risk>) {
+    let Some(old_content) = change.old_content.as_deref() else {
+        return;
+    };
+    let Some(new_content) = change.new_content.as_deref() else {
+        return;
+    };
+    let file_name = Path::new(display_path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !is_manifest_name(&file_name) {
+        return;
+    }
+    let old_deps = extract_dependencies(&file_name, old_content);
+    let new_deps = extract_dependencies(&file_name, new_content);
+    for (name, old_value) in old_deps {
+        match new_deps.get(&name) {
+            None => {
+                risks.push(Risk {
+                    kind: RiskKind::DependencyRemoved,
+                    severity: RiskSeverity::High,
+                    path: display_path.to_string(),
+                    symbol: name.clone(),
+                    symbol_kind: "dependency".to_string(),
+                    message: format!("Removed dependency `{}` from `{}`.", name, display_path),
+                    before: Some(old_value),
+                    after: None,
+                    references: Vec::new(),
+                });
+            }
+            Some(new_value) if new_value != &old_value => {
+                risks.push(Risk {
+                    kind: RiskKind::DependencyVersionChanged,
+                    severity: RiskSeverity::Medium,
+                    path: display_path.to_string(),
+                    symbol: name.clone(),
+                    symbol_kind: "dependency".to_string(),
+                    message: format!(
+                        "Dependency `{}` changed version in `{}`.",
+                        name, display_path
+                    ),
+                    before: Some(old_value),
+                    after: Some(new_value.clone()),
+                    references: Vec::new(),
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_manifest_name(file_name: &str) -> bool {
+    matches!(
+        file_name,
+        "package.json" | "cargo.toml" | "go.mod" | "pyproject.toml" | "pipfile" | "setup.cfg"
+    ) || (file_name.starts_with("requirements") && file_name.ends_with(".txt"))
+}
+
+fn extract_dependencies(file_name: &str, content: &str) -> BTreeMap<String, String> {
+    let mut deps = BTreeMap::new();
+    match file_name {
+        "package.json" => {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(content) else {
+                return deps;
+            };
+            for section in [
+                "dependencies",
+                "devDependencies",
+                "peerDependencies",
+                "optionalDependencies",
+            ] {
+                if let Some(map) = value.get(section).and_then(|value| value.as_object()) {
+                    for (name, version) in map {
+                        let version = version
+                            .as_str()
+                            .map(str::to_string)
+                            .unwrap_or_else(|| version.to_string());
+                        deps.insert(name.clone(), format!("{section}: {version}"));
+                    }
+                }
+            }
+        }
+        "cargo.toml" | "pyproject.toml" | "pipfile" => {
+            let mut section = String::new();
+            let mut in_pyproject_dependencies = false;
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                    section = trimmed.trim_matches(['[', ']']).trim().to_ascii_lowercase();
+                    in_pyproject_dependencies = false;
+                    continue;
+                }
+                if file_name == "pyproject.toml" {
+                    if trimmed.to_ascii_lowercase().starts_with("dependencies")
+                        && trimmed.contains('[')
+                    {
+                        in_pyproject_dependencies = !trimmed.contains(']');
+                        if let Some((_, rest)) = trimmed.split_once('[') {
+                            for spec in quoted_items(rest) {
+                                insert_requirement(&mut deps, &spec);
+                            }
+                        }
+                        continue;
+                    }
+                    if in_pyproject_dependencies {
+                        if trimmed.starts_with(']') {
+                            in_pyproject_dependencies = false;
+                            continue;
+                        }
+                        for spec in quoted_items(trimmed) {
+                            insert_requirement(&mut deps, &spec);
+                        }
+                        continue;
+                    }
+                    if !section.ends_with("dependencies") {
+                        continue;
+                    }
+                }
+                if file_name == "cargo.toml"
+                    && !(section.ends_with("dependencies") || section == "workspace.dependencies")
+                {
+                    continue;
+                }
+                if file_name == "pipfile" && section != "packages" && section != "dev-packages" {
+                    continue;
+                }
+                if let Some((name, value)) = trimmed.split_once('=') {
+                    let name = name.trim().trim_matches(['"', '\'']);
+                    let value = value.trim().trim_end_matches(',');
+                    if !name.is_empty() && !value.is_empty() {
+                        deps.insert(name.to_string(), format!("{section}: {value}"));
+                    }
+                }
+            }
+        }
+        "go.mod" => {
+            let mut in_require = false;
+            for line in content.lines() {
+                let trimmed = line.split("//").next().unwrap_or("").trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if trimmed.starts_with("require (") {
+                    in_require = true;
+                    continue;
+                }
+                if in_require && trimmed == ")" {
+                    in_require = false;
+                    continue;
+                }
+                let entry = if let Some(rest) = trimmed.strip_prefix("require ") {
+                    if rest.trim_start().starts_with('(') {
+                        in_require = true;
+                        continue;
+                    }
+                    rest.trim()
+                } else if in_require {
+                    trimmed
+                } else {
+                    continue;
+                };
+                let parts: Vec<&str> = entry.split_whitespace().collect();
+                if parts.len() >= 2 {
+                    deps.insert(parts[0].to_string(), parts[1].to_string());
+                }
+            }
+        }
+        _ if file_name.starts_with("requirements") => {
+            for line in content.lines() {
+                let trimmed = line.split('#').next().unwrap_or("").trim();
+                if trimmed.is_empty() || trimmed.starts_with('-') {
+                    continue;
+                }
+                insert_requirement(&mut deps, trimmed);
+            }
+        }
+        _ => {}
+    }
+    deps
+}
+
+fn quoted_items(line: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut chars = line.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '"' || ch == '\'' {
+            let quote = ch;
+            let mut value = String::new();
+            for next in chars.by_ref() {
+                if next == quote {
+                    break;
+                }
+                value.push(next);
+            }
+            if !value.is_empty() {
+                items.push(value);
+            }
+        }
+    }
+    items
+}
+
+fn insert_requirement(deps: &mut BTreeMap<String, String>, spec: &str) {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return;
+    }
+    let split_at = spec
+        .find(['=', '<', '>', '~', '!', '[', ' '])
+        .unwrap_or(spec.len());
+    let name = spec[..split_at].trim().to_ascii_lowercase();
+    let version = spec[split_at..].trim();
+    if !name.is_empty() {
+        deps.insert(
+            name,
+            if version.is_empty() {
+                "*".to_string()
+            } else {
+                version.to_string()
+            },
+        );
+    }
+}
+
+fn analyze_env_var_change(
+    change: &Change,
+    display_path: &str,
+    files: &[(String, String)],
+    options: &ImpactOptions,
+    risks: &mut Vec<Risk>,
+) {
+    let old_content = change.old_content.as_deref().unwrap_or("");
+    let new_content = change.new_content.as_deref().unwrap_or("");
+    if old_content == new_content {
+        return;
+    }
+    let old_vars = extract_env_vars(old_content);
+    let new_vars = extract_env_vars(new_content);
+    for var in old_vars.difference(&new_vars) {
+        let references = find_references(
+            files,
+            var,
+            Some(display_path),
+            options.max_references_per_risk,
+        );
+        risks.push(Risk {
+            kind: RiskKind::EnvVarRemoved,
+            severity: RiskSeverity::Medium,
+            path: display_path.to_string(),
+            symbol: var.clone(),
+            symbol_kind: "environment variable".to_string(),
+            message: format!(
+                "Removed environment variable `{}` used in `{}`.",
+                var, display_path
+            ),
+            before: None,
+            after: None,
+            references,
+        });
+    }
+}
+
+fn extract_env_vars(source: &str) -> BTreeSet<String> {
+    const PATTERNS: &[(&str, bool)] = &[
+        ("process.env.", true),
+        ("import.meta.env.", true),
+        ("os.environ[", false),
+        ("os.environ.get(", false),
+        ("os.getenv(", false),
+        ("std::env::var(", false),
+        ("env::var(", false),
+        ("os.Getenv(", false),
+        ("Environment.GetEnvironmentVariable(", false),
+    ];
+    let mut vars = BTreeSet::new();
+    for line in source.lines() {
+        for (pattern, bare_identifier) in PATTERNS {
+            let mut rest = line;
+            while let Some(index) = rest.find(pattern) {
+                let after = &rest[index + pattern.len()..];
+                let name = if *bare_identifier {
+                    let end = after
+                        .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+                        .unwrap_or(after.len());
+                    after[..end].to_string()
+                } else {
+                    take_quoted(after).unwrap_or_default()
+                };
+                if !name.is_empty()
+                    && name
+                        .chars()
+                        .next()
+                        .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+                    && name
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                {
+                    vars.insert(name);
+                }
+                rest = after;
+            }
+        }
+    }
+    vars
+}
+
+fn take_quoted(input: &str) -> Option<String> {
+    let trimmed = input.trim_start();
+    let quote = trimmed.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let rest = &trimmed[1..];
+    let end = rest.find(quote)?;
+    Some(rest[..end].to_string())
+}
+
+fn normalize_whitespace(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn analyze_sql_change(change: &Change, display_path: &str, risks: &mut Vec<Risk>) {
+    if !display_path.to_ascii_lowercase().ends_with(".sql") {
+        return;
+    }
+    let old_content = change.old_content.as_deref().unwrap_or("");
+    let new_content = change.new_content.as_deref().unwrap_or("");
+    let old_lines: BTreeSet<String> = old_content
+        .lines()
+        .map(|line| normalize_whitespace(line).to_ascii_lowercase())
+        .collect();
+    for line in new_content.lines() {
+        let normalized = normalize_whitespace(line).to_ascii_lowercase();
+        if normalized.is_empty() || old_lines.contains(&normalized) {
+            continue;
+        }
+        let dangerous = normalized.contains("drop table")
+            || normalized.contains("alter table")
+            || normalized.contains("drop column")
+            || normalized.contains("rename table")
+            || normalized.starts_with("truncate ");
+        if dangerous {
+            risks.push(Risk {
+                kind: RiskKind::SqlSchemaChanged,
+                severity: RiskSeverity::Medium,
+                path: display_path.to_string(),
+                symbol: clip_snippet(line.trim()),
+                symbol_kind: "sql".to_string(),
+                message: format!(
+                    "New destructive SQL statement in `{}`: {}",
+                    display_path,
+                    clip_snippet(line.trim())
+                ),
+                before: None,
+                after: Some(line.trim().to_string()),
+                references: Vec::new(),
+            });
+        }
+    }
+}
+
 fn find_references(
     files: &[(String, String)],
     symbol: &str,
@@ -585,12 +1117,7 @@ fn find_references(
     if max == 0 {
         return Vec::new();
     }
-    let base = symbol
-        .trim_start_matches(['.', '#'])
-        .rsplit(['.', ':'])
-        .next()
-        .unwrap_or(symbol);
-    let token = base.trim_start_matches(['.', '#']);
+    let token = base_token(symbol);
     if token.is_empty() {
         return Vec::new();
     }
@@ -600,7 +1127,7 @@ fn find_references(
             continue;
         }
         for (index, line) in content.lines().enumerate() {
-            if contains_identifier(line, token) {
+            if contains_identifier(line, &token) {
                 let snippet = clip_snippet(line.trim());
                 references.push(Reference {
                     path: path.clone(),

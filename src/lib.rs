@@ -6,6 +6,7 @@
 pub mod graph;
 pub mod impact;
 pub mod language;
+pub mod mcp;
 pub mod output;
 pub mod prune;
 pub mod repo;
@@ -15,15 +16,16 @@ pub mod tokens;
 
 pub use graph::{FileNode, Graph, build_graph};
 pub use impact::{
-    ImpactError, ImpactOptions, ImpactReport, Reference, Risk, RiskKind, RiskSeverity,
-    analyze_repository_impact, render_ledger_with_impact,
+    ImpactError, ImpactOptions, ImpactReport, ImpactSummary, Reference, Risk, RiskKind,
+    RiskSeverity, analyze_repository_impact, render_ledger_with_impact,
 };
 pub use language::Language;
 pub use output::{OutputFile, display_path, fence_language, render_ledger, render_markdown};
 pub use prune::render_file;
 pub use repo::{
     DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_VISITED_FILES, DEFAULT_TOKEN_BUDGET, RepoTrimOptions,
-    RepotrimError, SkipReason, SkippedFile, TRUNCATION_MARKER, TrimmedRepo, trim_repository,
+    RepotrimError, SkipReason, SkippedFile, TRUNCATION_MARKER, TrimStats, TrimmedRepo,
+    trim_repository, trim_repository_with_stats,
 };
 pub use root::{TsConfig, find_repo_root};
 pub use tokens::count;

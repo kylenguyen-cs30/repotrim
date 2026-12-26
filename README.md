@@ -33,8 +33,9 @@ It works on a single focal file or an entire repository.
   docstrings; function bodies become `…`.
 - **Hard budget** — output never exceeds your token limit (25,000 by default).
 - **Whole-repo mode** — point it at any checkout; it walks, ranks, selects, and packs for you.
-- **Impact checks** — compare a working tree against git and flag removed or changed public APIs
-  with local call sites.
+- **Impact checks** — compare a working tree against git and flag removed or changed public APIs,
+  env vars, dependencies, destructive SQL, and affected tests/call sites.
+- **MCP ready** — run `repotrim --mcp` as a stdio tool server for OpenCode and other MCP clients.
 - **Offline and deterministic** — local filesystem only, no network, byte-identical results.
 
 ## Quick start
@@ -73,6 +74,12 @@ repotrim --repo . --impact
 
 # Compare against another branch/ref and include the impact report in JSON
 repotrim --repo . --impact --base main --json
+
+# Include caller files as focal context, print savings stats, fail CI on high risk
+repotrim --repo . --impact --include-callers --stats --fail-on high
+
+# Run as an MCP server over stdio (no localhost port needed)
+repotrim --mcp
 ```
 
 Repo mode walks the repository deterministically, prioritizes README/manifests/workflows
@@ -88,10 +95,47 @@ files) against `HEAD` or `--base <REV>` and returns a report of potentially brea
 
 - Removed public functions, methods, types, properties, constants, and CSS selectors
 - Changed public signatures or symbol kinds
+- Removed environment variables and dependency manifest removals/version changes
+- New destructive SQL (`DROP TABLE`, `ALTER TABLE`, `DROP COLUMN`, `TRUNCATE`)
 - Local files and lines that still reference each affected symbol
+- Suggested affected test files
 
-The report is appended to Markdown output or included under `"impact"` in `--json` output. It works
-offline using the local git checkout and the same supported languages as repo mode.
+The report includes a severity summary and is appended to Markdown output or included under
+`"impact"` in `--json` output. Useful flags:
+
+- `--include-callers` — re-run the trim with affected caller files as focal context.
+- `--fail-on high|medium|low` — exit non-zero when risks meet the threshold (CI-friendly).
+- `--stats` — print original tokens → selected tokens and savings percentage to stderr; also included
+  as `"stats"` in `--json` output.
+
+It works offline using the local git checkout and the same supported languages as repo mode.
+
+## MCP server
+
+`repotrim --mcp` starts a stdio MCP server (newline-delimited JSON-RPC 2.0) — **no localhost port or
+daemon is required**. The client launches the process and speaks over stdin/stdout.
+
+Tools exposed:
+
+- `trim_repository` — arguments: `repo_root`, optional `token_budget`, `focal_files`,
+  `max_visited_files`, `max_file_bytes`, `format` (`markdown` | `json`)
+- `analyze_repository_impact` — arguments: `repo_root`, optional `base_rev`, `max_changed_files`,
+  `max_references_per_risk`, `format` (`markdown` | `json`)
+
+OpenCode config example (`opencode.json`):
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "repotrim": {
+      "type": "local",
+      "command": ["repotrim", "--mcp"],
+      "enabled": true
+    }
+  }
+}
+```
 
 ```markdown
 ## Potential breaking changes
@@ -177,8 +221,10 @@ let impact = analyze_repository_impact(Path::new("."), &ImpactOptions::default()
 println!("{}", impact.to_markdown());
 ```
 
-See `src/repo/mod.rs` for `RepoTrimOptions`, `TrimmedRepo`, `SkipReason`, and `RepotrimError`,
-and `src/impact/mod.rs` for `ImpactOptions`, `ImpactReport`, `Risk`, and `RiskKind`.
+For token savings statistics, use `trim_repository_with_stats` to also receive `TrimStats`. See
+`src/repo/mod.rs` for `RepoTrimOptions`, `TrimmedRepo`, `TrimStats`, `SkipReason`, and
+`RepotrimError`, and `src/impact/mod.rs` for `ImpactOptions`, `ImpactReport`, `ImpactSummary`,
+`Risk`, and `RiskKind`.
 
 ## Safety
 

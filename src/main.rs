@@ -3,12 +3,20 @@ use std::io::ErrorKind;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, anyhow};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use repotrim::{
-    ImpactOptions, OutputFile, RepoTrimOptions, analyze_repository_impact, build_graph, count,
-    display_path, fence_language, render_file, render_ledger, render_ledger_with_impact,
-    render_markdown, trim_repository,
+    ImpactOptions, ImpactReport, OutputFile, RepoTrimOptions, analyze_repository_impact,
+    build_graph, count, display_path, fence_language, render_file, render_ledger, render_markdown,
+    trim_repository, trim_repository_with_stats,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum FailOn {
+    Never,
+    High,
+    Medium,
+    Low,
+}
 
 /// Trim repository context for LLMs and AI coding harnesses.
 #[derive(Debug, Parser)]
@@ -35,9 +43,25 @@ struct Cli {
     #[arg(long, requires = "repo")]
     impact: bool,
 
+    /// Include affected caller/reference files as focal context with --impact
+    #[arg(long, requires = "impact")]
+    include_callers: bool,
+
     /// Git revision to compare the working tree against for --impact
     #[arg(long, value_name = "REV", requires = "impact", default_value = "HEAD")]
     base: String,
+
+    /// Exit non-zero when impact risks reach this severity
+    #[arg(long, value_enum, requires = "impact")]
+    fail_on: Option<FailOn>,
+
+    /// Print token savings statistics to stderr
+    #[arg(long, requires = "repo")]
+    stats: bool,
+
+    /// Run as an MCP server over stdio (for OpenCode and other MCP clients)
+    #[arg(long)]
+    mcp: bool,
 
     /// Print the JSON token ledger instead of the Markdown bundle
     #[arg(long)]
@@ -57,15 +81,37 @@ fn resolve_files(files: &[PathBuf]) -> Result<Vec<PathBuf>> {
         .collect()
 }
 
+fn should_fail(report: &ImpactReport, threshold: FailOn) -> bool {
+    match threshold {
+        FailOn::Never => false,
+        FailOn::High => report.summary.high > 0,
+        FailOn::Medium => report.summary.high + report.summary.medium > 0,
+        FailOn::Low => report.summary.total > 0,
+    }
+}
+
 fn run(cli: Cli) -> Result<()> {
+    if cli.mcp {
+        if cli.repo.is_some() || !cli.files.is_empty() || cli.impact {
+            return Err(anyhow!(
+                "--mcp cannot be combined with FILE arguments or repo/impact options"
+            ));
+        }
+        repotrim::mcp::serve_stdio()?;
+        return Ok(());
+    }
+
     if let Some(repo) = cli.repo {
-        let trimmed = trim_repository(
-            &repo,
-            &RepoTrimOptions {
-                token_budget: cli.budget,
-                ..Default::default()
-            },
-        )?;
+        let base_options = RepoTrimOptions {
+            token_budget: cli.budget,
+            ..Default::default()
+        };
+        let (mut trimmed, mut stats) = if cli.stats {
+            let (trimmed, stats) = trim_repository_with_stats(&repo, &base_options)?;
+            (trimmed, Some(stats))
+        } else {
+            (trim_repository(&repo, &base_options)?, None)
+        };
         let impact_report = if cli.impact {
             Some(analyze_repository_impact(
                 &repo,
@@ -77,6 +123,41 @@ fn run(cli: Cli) -> Result<()> {
         } else {
             None
         };
+
+        if cli.include_callers
+            && let Some(report) = &impact_report
+        {
+            let mut focal_files: Vec<PathBuf> = trimmed
+                .files
+                .iter()
+                .filter(|file| file.focal)
+                .map(|file| PathBuf::from(&file.path))
+                .collect();
+            for risk in &report.risks {
+                for reference in &risk.references {
+                    let path = PathBuf::from(&reference.path);
+                    if !focal_files.contains(&path) {
+                        focal_files.push(path);
+                    }
+                }
+            }
+            if !focal_files.is_empty() {
+                let callers_options = RepoTrimOptions {
+                    token_budget: cli.budget,
+                    focal_files,
+                    ..Default::default()
+                };
+                if cli.stats {
+                    let (new_trimmed, new_stats) =
+                        trim_repository_with_stats(&repo, &callers_options)?;
+                    trimmed = new_trimmed;
+                    stats = Some(new_stats);
+                } else {
+                    trimmed = trim_repository(&repo, &callers_options)?;
+                }
+            }
+        }
+
         for warning in &trimmed.warnings {
             eprintln!("warning: {warning}");
         }
@@ -89,11 +170,17 @@ fn run(cli: Cli) -> Result<()> {
             eprintln!("skipped: {} ({:?})", skipped.path, skipped.reason);
         }
         if cli.json {
-            if let Some(report) = &impact_report {
-                println!("{}", render_ledger_with_impact(&trimmed.files, report));
-            } else {
-                println!("{}", trimmed.to_ledger_json());
+            let mut ledger: serde_json::Value;
+            ledger = serde_json::from_str(&trimmed.to_ledger_json())?;
+            if let Some(object) = ledger.as_object_mut() {
+                if let Some(report) = &impact_report {
+                    object.insert("impact".to_string(), serde_json::to_value(report)?);
+                }
+                if let Some(stats) = &stats {
+                    object.insert("stats".to_string(), serde_json::to_value(stats)?);
+                }
             }
+            println!("{}", serde_json::to_string_pretty(&ledger)?);
         } else {
             print!("{}", trimmed.to_markdown());
             if let Some(report) = &impact_report {
@@ -102,6 +189,20 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 print!("{}", report.to_markdown());
             }
+        }
+        if let Some(stats) = &stats {
+            eprintln!("stats: {}", stats.summary_line());
+        }
+        if let Some(report) = &impact_report
+            && let Some(threshold) = cli.fail_on
+            && should_fail(report, threshold)
+        {
+            return Err(anyhow!(
+                "impact check failed: {} high, {} medium, {} low risk(s)",
+                report.summary.high,
+                report.summary.medium,
+                report.summary.low
+            ));
         }
         return Ok(());
     }

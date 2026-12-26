@@ -94,6 +94,31 @@ impl TrimmedRepo {
     }
 }
 
+/// Token savings statistics for a repo-mode trim.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct TrimStats {
+    pub original_tokens: usize,
+    pub selected_tokens: usize,
+    pub saved_tokens: usize,
+    pub saved_percent: f64,
+    pub files_selected: usize,
+    pub files_skipped: usize,
+}
+
+impl TrimStats {
+    /// Human-readable one-line summary for CLI output.
+    pub fn summary_line(&self) -> String {
+        format!(
+            "{} -> {} tokens ({:.1}% saved) · {} files included · {} skipped",
+            self.original_tokens,
+            self.selected_tokens,
+            self.saved_percent,
+            self.files_selected,
+            self.files_skipped
+        )
+    }
+}
+
 /// Errors returned by [`trim_repository`].
 #[derive(Debug, thiserror::Error)]
 pub enum RepotrimError {
@@ -115,6 +140,22 @@ pub fn trim_repository(
     repo_root: &Path,
     options: &RepoTrimOptions,
 ) -> Result<TrimmedRepo, RepotrimError> {
+    trim_repository_inner(repo_root, options).map(|(trimmed, _)| trimmed)
+}
+
+/// Like [`trim_repository`], also returning token savings statistics comparing
+/// the whole walked repository with the selected bundle.
+pub fn trim_repository_with_stats(
+    repo_root: &Path,
+    options: &RepoTrimOptions,
+) -> Result<(TrimmedRepo, TrimStats), RepotrimError> {
+    trim_repository_inner(repo_root, options)
+}
+
+fn trim_repository_inner(
+    repo_root: &Path,
+    options: &RepoTrimOptions,
+) -> Result<(TrimmedRepo, TrimStats), RepotrimError> {
     let root_meta = std::fs::metadata(repo_root)
         .map_err(|_| RepotrimError::InvalidRoot(repo_root.to_path_buf()))?;
     if !root_meta.is_dir() {
@@ -127,6 +168,11 @@ pub fn trim_repository(
     }
 
     let walked = walk::walk_repository(&root, options)?;
+    let original_tokens = walked
+        .files
+        .iter()
+        .map(|file| crate::tokens::count(&file.content))
+        .sum::<usize>();
     let (candidates, select_warnings) = select::assemble_candidates(&root, options, &walked.files)?;
     let mut skipped = walked.skipped;
     let mut warnings = walked.warnings;
@@ -137,11 +183,28 @@ pub fn trim_repository(
         &mut skipped,
         &mut warnings,
     );
+    let saved_tokens = original_tokens.saturating_sub(total_tokens);
+    let saved_percent = if original_tokens == 0 {
+        0.0
+    } else {
+        (saved_tokens as f64 / original_tokens as f64) * 100.0
+    };
+    let stats = TrimStats {
+        original_tokens,
+        selected_tokens: total_tokens,
+        saved_tokens,
+        saved_percent,
+        files_selected: files.len(),
+        files_skipped: skipped.len(),
+    };
 
-    Ok(TrimmedRepo {
-        files,
-        total_tokens,
-        skipped,
-        warnings,
-    })
+    Ok((
+        TrimmedRepo {
+            files,
+            total_tokens,
+            skipped,
+            warnings,
+        },
+        stats,
+    ))
 }

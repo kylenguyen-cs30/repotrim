@@ -218,6 +218,101 @@ fn removed_css_selector_is_reported_with_html_reference() {
 }
 
 #[test]
+fn reports_dependency_env_sql_and_affected_test_signals() {
+    let dir = temp_repo("signals");
+    write(
+        &dir,
+        "package.json",
+        "{\n  \"dependencies\": {\n    \"express\": \"^4.0.0\",\n    \"left-pad\": \"1.0.0\"\n  }\n}\n",
+    );
+    write(
+        &dir,
+        "src/config.ts",
+        "export const apiUrl = process.env.API_URL;\nexport const keep = process.env.KEEP_ME;\n",
+    );
+    write(
+        &dir,
+        "src/config.test.ts",
+        "import { apiUrl } from \"./config\";\nconsole.log(apiUrl);\n",
+    );
+    write(
+        &dir,
+        "migrations/001.sql",
+        "CREATE TABLE users (id INT, name TEXT);\n",
+    );
+    commit_all(&dir, "initial");
+
+    write(
+        &dir,
+        "src/config.ts",
+        "export const keep = process.env.KEEP_ME;\n",
+    );
+    write(
+        &dir,
+        "package.json",
+        "{\n  \"dependencies\": {\n    \"express\": \"^5.0.0\"\n  }\n}\n",
+    );
+    write(
+        &dir,
+        "migrations/001.sql",
+        "CREATE TABLE users (id INT, name TEXT);\nALTER TABLE users DROP COLUMN name;\n",
+    );
+
+    let report = analyze_repository_impact(&dir, &ImpactOptions::default()).unwrap();
+    let kinds: Vec<&RiskKind> = report.risks.iter().map(|risk| &risk.kind).collect();
+    assert!(
+        kinds.contains(&&RiskKind::EnvVarRemoved),
+        "risks: {report:?}"
+    );
+    assert!(
+        kinds.contains(&&RiskKind::DependencyRemoved),
+        "risks: {report:?}"
+    );
+    assert!(
+        kinds.contains(&&RiskKind::DependencyVersionChanged),
+        "risks: {report:?}"
+    );
+    assert!(
+        kinds.contains(&&RiskKind::SqlSchemaChanged),
+        "risks: {report:?}"
+    );
+    assert!(
+        report
+            .risks
+            .iter()
+            .any(|risk| risk.kind == RiskKind::EnvVarRemoved && risk.symbol == "API_URL")
+    );
+    assert!(
+        report
+            .risks
+            .iter()
+            .any(|risk| risk.kind == RiskKind::DependencyRemoved && risk.symbol == "left-pad")
+    );
+    assert!(
+        report
+            .risks
+            .iter()
+            .any(|risk| risk.kind == RiskKind::DependencyVersionChanged
+                && risk.symbol == "express")
+    );
+    assert!(
+        report
+            .affected_tests
+            .iter()
+            .any(|test| test == "src/config.test.ts"),
+        "affected tests: {:?}",
+        report.affected_tests
+    );
+    assert_eq!(report.summary.total, report.risks.len());
+    assert!(report.summary.high >= 1);
+    assert!(report.summary.medium >= 1);
+    assert!(report.to_markdown().contains("Affected tests"));
+    assert!(report.to_markdown().contains("3 high") || report.to_markdown().contains("high,"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn cli_json_embeds_impact_report() {
     let dir = temp_repo("cli");
     write(
@@ -279,6 +374,83 @@ fn cli_json_embeds_impact_report() {
     let stdout = String::from_utf8_lossy(&markdown.stdout);
     assert!(stdout.contains("## Potential breaking changes"));
     assert!(stdout.contains("Public function `greet` changed signature"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_include_callers_stats_and_fail_on() {
+    let dir = temp_repo("cli-flags");
+    write(
+        &dir,
+        "src/helper.ts",
+        "export function greet(name: string): string {\n  return \"Hello, \" + name;\n}\n",
+    );
+    write(
+        &dir,
+        "src/main.ts",
+        "import { greet } from \"./helper\";\nconsole.log(greet(\"x\"));\n",
+    );
+    write(
+        &dir,
+        "src/service.ts",
+        "import { greet } from \"./helper\";\nexport function run() {\n  return greet(\"service\");\n}\n",
+    );
+    commit_all(&dir, "initial");
+    write(
+        &dir,
+        "src/helper.ts",
+        "export function greet(name: string, loud: boolean): string {\n  return loud ? name.toUpperCase() : name;\n}\n",
+    );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_repotrim"))
+        .args([
+            "--repo",
+            dir.to_str().unwrap(),
+            "--budget",
+            "800",
+            "--impact",
+            "--include-callers",
+            "--stats",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let ledger: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let files = ledger["files"].as_array().unwrap();
+    let service = files
+        .iter()
+        .find(|file| file["path"] == "src/service.ts")
+        .expect("caller file included");
+    assert_eq!(service["focal"], true, "caller should be focal");
+    assert!(ledger["stats"]["original_tokens"].as_u64().unwrap() > 0);
+    assert!(ledger["stats"]["saved_percent"].is_number());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("stats:"), "stderr: {stderr}");
+    assert!(stderr.contains("saved"), "stderr: {stderr}");
+
+    let failing = Command::new(env!("CARGO_BIN_EXE_repotrim"))
+        .args([
+            "--repo",
+            dir.to_str().unwrap(),
+            "--budget",
+            "800",
+            "--impact",
+            "--fail-on",
+            "high",
+        ])
+        .output()
+        .unwrap();
+    assert!(!failing.status.success());
+    let stderr = String::from_utf8_lossy(&failing.stderr);
+    assert!(stderr.contains("impact check failed"), "stderr: {stderr}");
+    let stdout = String::from_utf8_lossy(&failing.stdout);
+    assert!(stdout.contains("Potential breaking changes"));
 
     let _ = fs::remove_dir_all(&dir);
 }
