@@ -12,6 +12,10 @@ and a hard token budget—without dumping an entire repository into the prompt.<
 
 <p align="center"><b><a href="#quick-start">Install</a></b> · <a href="#usage">Usage</a> · <a href="#languages">Languages</a> · <a href="#library">Library</a> · <a href="#safety">Safety</a></p>
 
+<p align="center">
+  <img src="docs/assets/demo.gif" alt="repotrim trimming a demo repository into a Markdown bundle and JSON token ledger" width="792">
+</p>
+
 ---
 
 ## Why repotrim?
