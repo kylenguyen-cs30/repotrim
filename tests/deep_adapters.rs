@@ -290,10 +290,12 @@ fn deep_clang_requires_compile_commands_and_reports_confirmed_error_with_it() {
             .any(|run| run.tool == "clang" && run.status == "skipped")
     );
 
-    let compile_db = format!(
-        "[{{\"directory\":\"{}\",\"command\":\"clang -fsyntax-only main.c\",\"file\":\"main.c\"}}]\n",
-        dir.to_string_lossy()
-    );
+    let compile_db = serde_json::json!([{
+        "directory": dir.to_string_lossy(),
+        "command": "clang -fsyntax-only main.c",
+        "file": "main.c"
+    }])
+    .to_string();
     write(&dir, "compile_commands.json", &compile_db);
     let report = analyze_repository_impact(&dir, &deep_options()).unwrap();
     let risk = report
